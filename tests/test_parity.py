@@ -188,7 +188,7 @@ def test_limits_are_needed_and_only_apply_where_they_were_taken():
     assert result.status == "UNKNOWN" and result.next_probe == "calibrate_on_healthy_runs"
     assert "measured but not judged" in result.note and "tokens beyond x2," in result.note
     plain = parity.Gate(0.1, 0.01)
-    assert (plain.ratio, plain.min_tokens, plain.min_prompts) == (2, 256, 1)
+    assert (plain.ratio, plain.min_tokens, plain.min_prompts) == (2, 256, 8)
     here = replace(GATE, environment="8xA100 bf16")
     assert check(a, c, ids, prompts, gate=here).status == "UNKNOWN"
     same = replace(EVIDENCE, environment="8xA100 bf16")
@@ -198,10 +198,13 @@ def test_limits_are_needed_and_only_apply_where_they_were_taken():
     assert check(a, c, ids, prompts, gate=replace(GATE, min_prompts=16)).ok
     shared = [prompts[0]] * len(prompts)
     two = replace(GATE, min_prompts=2)
-    for given, text in (((ids, shared), "1 independent"), ((), "an unrecorded number of indep")):
+    for given, text in (((ids, shared), "1 independent"), ((), "0 independent prompts on record")):
         result = check(a, c, *given, gate=two)
         assert (result.status, result.next_probe) == ("UNKNOWN", "collect_more_responses")
-        assert text in str(result)
+        assert text in str(result) and "a pass needs at least 2" in str(result)
+        # A contradiction needs no second prompt to be one.
+        off = [[x - 1 for x in row] for row in a]
+        assert check(a, off, *given, gate=two).status == "FAIL"
     nan = math.nan
     for bad in (
         *({"max_p99": 0}, {"ratio": 1}, {"max_tail_rate": 1}, {"max_gap": 0.1}),
@@ -230,10 +233,16 @@ def test_masked_tokens_are_not_compared():
     for t in range(5, 15):
         a[2][t], c[2][t], mask[2][t] = None, 40.0, 0
     assert parity.check(trace(a, c, ids, prompts, mask=mask), gate=GATE).ok
-    mask[4] = [0] * len(mask[4])
-    c[4] = [-9.0] * len(c[4])
+    mask[4], scored = [0] * len(mask[4]), a[4]
+    a[4], c[4] = [None] * len(a[4]), [-9.0] * len(c[4])
     result = parity.check(trace(a, c, ids, prompts, mask=mask), gate=GATE)
     assert result.ok and "1 fully masked" in result.boundary
+    # The engine did sample this response, and the trainer has no score of its own for it.
+    a[4] = scored
+    result = parity.check(trace(a, c, ids, prompts, mask=mask), gate=GATE)
+    assert (result.status, result.next_probe) == ("UNKNOWN", "complete_the_capture"), result
+    assert "the first at sample=4 response_token=0. With them this case does not" in str(result)
+    a[4] = [None] * len(a[4])
     empty = [[0] * len(row) for row in a]
     assert parity.check(trace(a, c, ids, prompts, mask=empty), gate=GATE).status == "UNKNOWN"
     a[1][3] = None
@@ -537,7 +546,8 @@ def test_prefill_that_scored_other_tokens_is_set_aside():
     wrong["1"] = [(-1.0, 5)]
     result = check(a, c, ids, prompts, prefill=wrong)
     found = {f.position: f.reason for f in result.findings if f.check == "parity_prefill"}
-    assert f"not {ids[0][4]}" in found["sample=0 response_token=4"]
+    assert "not name the token sampled here" in found["sample=0 response_token=4"]
+    assert str(ids[0][4]) not in found["sample=0 response_token=4"]  # reports are passed on
     assert "unknown sample" in found["sample=ghost"] and "1 scores" in found["sample=1"]
     assert len(found) == 3
     assert result.next_probe == "collect_prefill_B_and_repeats"
@@ -595,6 +605,46 @@ def test_later_scores_in_a_shape_nobody_can_read_do_not_pass(name):
     assert parity.check(case, gate=GATE, **{name: None}).ok
 
 
+@pytest.mark.parametrize("name", ["prefill", "prefill_again", "actor_again"])
+def test_later_scores_of_one_value_were_not_measured(name):
+    a, c, ids, prompts = scores()
+    probe = "collect_frozen_recompute" if name == "actor_again" else "fix_prefill_scoring"
+
+    def judge(actor, value=-1.0, rows=16):
+        given = {str(i): [value] * len(ids[i]) for i in range(rows)}
+        if name != "actor_again":
+            given = {k: list(zip(v, ids[int(k)], strict=True)) for k, v in given.items()}
+        return check(a, actor, ids, prompts, **{name: given})
+
+    result = judge(c)
+    assert (result.status, result.next_probe) == ("UNKNOWN", probe), result
+    assert "is -1, a placeholder and no measurement" in str(result)
+    # They do not say which side moved either.
+    worse = [[x - (t % 4 == 0) for t, x in enumerate(row)] for row in c]
+    result = judge(worse)
+    assert (result.status, result.next_probe) == ("FAIL", "collect_prefill_B_and_repeats"), result
+
+
+def test_a_second_prefill_counts_where_the_first_is_missing():
+    a, c, ids, prompts = scores()
+    right, wrong = b_of(a, ids), b_of([[x - 3 for x in row] for row in a], ids)
+    half = {key: right[key] for key in ids_of(ids)[:8]}
+    rest = {key: wrong[key] for key in ids_of(ids)[8:]}
+    for given in ({}, {"prefill": half}):
+        result = check(a, c, ids, prompts, prefill_again=rest, **given)
+        assert (result.status, result.next_probe) == ("FAIL", "fix_prefill_scoring"), given
+        assert result.findings[-1].position.startswith("sample=8 ")
+    # It picks the side as well.
+    worse = [[x - (t % 4 == 0) for t, x in enumerate(row)] for row in c]
+    result = check(a, worse, ids, prompts, prefill_again=right)
+    assert result.next_probe == "check_weights_then_compare_layers_and_routing", result
+    assert result.metrics["B/C"].tail_rate > 0.1 and "B/B" not in result.metrics
+    heated = replace(EVIDENCE, raw_t1_unfiltered=False, transform="temperature=0.6")
+    case = trace(a, c, ids, prompts, evidence=heated)
+    result = parity.check(case, gate=GATE, prefill_again=wrong)
+    assert result.ok and "B was not compared" in result.note
+
+
 def test_a_prefill_that_cannot_be_used_is_never_dropped_in_silence():
     a, c, ids, prompts = scores(responses=8, tokens=100)
     b = b_of(a, ids)
@@ -620,8 +670,13 @@ def test_a_prefill_that_cannot_be_used_is_never_dropped_in_silence():
     assert gap.next_probe == "fix_prefill_scoring"
     heated = replace(EVIDENCE, raw_t1_unfiltered=False, transform="temperature=0.6")
     case = trace(a, c, ids, prompts, evidence=heated)
-    raw = parity.check(case, gate=GATE, prefill=b_of([[x / 2 for x in row] for row in a], ids))
+    halved = b_of([[x / 2 for x in row] for row in a], ids)
+    raw = parity.check(case, gate=GATE, prefill=halved)
     assert raw.ok and "B was not compared" in raw.note
+    mask = [[int((i, t) != (3, 4)) for t in range(len(row))] for i, row in enumerate(ids)]
+    case = trace(a, c, ids, prompts, evidence=heated, mask=mask)
+    raw = parity.check(case, gate=GATE, prefill=halved)
+    assert "B was not compared" in raw.note and "the mask leaves out 1 tokens" in raw.note
 
 
 def test_a_few_later_scores_keep_a_run_from_passing_but_cannot_fail_it():
@@ -679,6 +734,123 @@ def test_a_job_that_was_fine_before_its_update_points_at_the_sync():
     result = check(a, worse, ids, prompts, before=early)
     assert result.next_probe == "resync_same_revision_and_rescore"
     assert "new weights arrived" in result.note
+    # It may be one of the healthy runs, which the limits do not judge.
+    known = replace(early, evidence=replace(EVIDENCE, run_id="step0"))
+    gate = replace(GATE, runs=("step0",))
+    assert check(a, worse, ids, prompts, before=known, gate=gate).note == result.note
+
+
+def test_a_run_with_other_options_than_the_job_does_not_speak_for_it():
+    a, c, ids, prompts = scores()
+    job = ["rollout.top_p=0.95", "rollout.n=8", "+seed='7'", "--fp16", "offload=yes", "z=1"]
+
+    def judge(actor=c, prefill=None, **context):
+        case = replace(trace(a, actor, ids, prompts), context=context)
+        return parity.check(case, gate=GATE, prefill=prefill)
+
+    same = ["offload=True", "seed=7", "--fp16", "rollout.n=8", "rollout.top_p=0.95", "z=1"]
+    same += [
+        "--dump-details",
+        "/tmp/x",
+        "trainer.logger=['console']",
+        "--disable-wandb-random-suffix",
+    ]
+    for context in ({}, {"options": same}, {"options": same, "job_options": job}):
+        result = judge(**context)
+        assert result.ok and not result.job_differs and not result.note, result
+    # The options the job names come first, whatever else the list of this run holds.
+    ran = ["a=1", "offload=1", "rollout.top_p=1.0", "seed=7", "--fast", "z=1", "rollout.n=8"]
+    result = judge(options=ran, job_options=job)
+    assert result.job_differs == (
+        "rollout.top_p=1.0 instead of 0.95", "--fp16=unset instead of set",
+        "--fast=set instead of unset", "a=1 instead of unset",
+    )  # fmt: skip
+    text = "nothing here speaks for the options of the job: this run had rollout.top_p=1.0 instead "
+    text += "of 0.95; --fp16=unset instead of set; --fast=set instead of unset and 1 more"
+    assert result.ok and result.note == text and text in str(result)
+    assert result.as_dict()["job_differs"] == result.job_differs
+    # sys.argv keeps a flag and its values apart.
+    argv = ["--top-k", "-1", "--fp16", "--data", "a", "b", "--use-wandb", "seed=1", "--top-p"]
+    job_argv = ["train.py", *argv, "0.95"]
+    argv = ["test.py", "--wandb-key", "x y", *argv, "1.0"]
+    argv[argv.index("b")] = "c"
+    result = judge(options=argv, job_options=job_argv)
+    assert result.job_differs == (
+        "--data=a c instead of a b", "--top-p=1.0 instead of 0.95",
+        "train.py=unset instead of set", "test.py=set instead of unset",
+    )  # fmt: skip
+    result = judge(options=["--data a c", "--n=1", "x"], job_options=["--data=a b", "--n 1", "x"])
+    assert result.job_differs == ("--data=a c instead of a b",)
+    three = judge(options=ran[1:], job_options=job)
+    assert len(three.job_differs) == 3 and three.note.endswith("--fast=set instead of unset")
+    worse = [[x - 1 for x in row] for row in c]
+    broken = judge(worse, b_of(a, ids), options=ran, job_options=job)
+    assert broken.status == "FAIL" and broken.note.startswith("prefill agrees with the engine")
+    assert broken.note.endswith(f"; {text}")
+
+
+def test_where_a_run_started_is_no_other_option():
+    """A probe loads the checkpoint of the job, which its weight revision says already."""
+    a, c, ids, prompts = scores()
+    began = ["trainer.resume_mode=resume_path", "trainer.resume_from_path=/ckpt/17"]
+    context = {"options": [*began, "a=1"], "job_options": ["trainer.resume_mode=auto", "a=1"]}
+    case = replace(trace(a, c, ids, prompts), context=context)
+    assert parity.check(case, gate=GATE).job_differs == ()
+
+
+def test_a_token_drawn_with_other_odds_than_recorded_is_a_defect(tmp_path):
+    """Raw scores on both sides agree whatever the temperature was, a processed one shows it."""
+    a, c, ids, prompts = scores()
+
+    def judge(processed, evidence=EVIDENCE, **change):
+        case = trace(a, c, ids, prompts, evidence=evidence, processed=processed, **change)
+        parity.save(case, tmp_path / "case")
+        result = parity.check(case, gate=GATE)
+        stored = parity.check(parity.load(tmp_path / "case"), gate=GATE)
+        seen, wanted = ([(f.status, f.check) for f in r.findings] for r in (stored, result))
+        assert seen == wanted
+        json.dumps(result.as_dict(), allow_nan=False)
+        return result
+
+    def change(i, t, value):
+        return [
+            [value if (i, t) == (j, u) else x for u, x in enumerate(r)] for j, r in enumerate(a)
+        ]
+
+    plain = parity.check(trace(a, c, ids, prompts), gate=GATE)
+    assert plain.ok and judge(a) == plain
+    assert judge([[float(f"{x:.4g}") for x in row] for row in a]).ok  # rounded when it was stored
+    cooled = judge([[x / 0.7 for x in row] for row in a])
+    assert cooled.next_probe == "recapture_raw_scores_at_temperature_1", cooled
+    (found,) = [f for f in cooled.findings if f.status == "FAIL"]
+    first = next(t for t, x in enumerate(a[0]) if x / 0.7 - x < -0.005)
+    assert (found.check, found.position) == ("parity_sampling", f"sample=0 response_token={first}")
+    assert (found.expected, found.observed) == (a[0][first], a[0][first] / 0.7)
+    assert "tokens drawn with other odds than the engine recorded" in found.reason
+    # The two come from one pass, so all that is allowed for is rounding, relative to the score.
+    for at in (min, max):
+        i, t = at(
+            ((i, t) for i in range(16) for t in range(40)), key=lambda spot: a[spot[0]][spot[1]]
+        )
+        room = 0.005 * max(1, -a[i][t])
+        assert judge(change(i, t, a[i][t] - 0.98 * room)).ok
+        assert not judge(change(i, t, a[i][t] - 1.02 * room)).ok
+    # One banned token is enough, and it needs no weight revision to be wrong.
+    unknown = replace(EVIDENCE, rollout_revision=None)
+    for value in (a[2][5] + 0.02, a[2][5] - 0.02, -math.inf, math.nan):
+        for evidence in (EVIDENCE, unknown):
+            result = judge(change(2, 5, value), evidence)
+            (found,) = [f for f in result.findings if f.status == "FAIL"]
+            assert found.position == "sample=2 response_token=5" and "first of 1 " in found.reason
+            assert result.status == "FAIL"
+    assert judge(a, unknown).status == "UNKNOWN"
+    # Tool output holds no such score, whether or not the engine kept one of its own there.
+    mask = [[int(t % 9 != 4) for t in range(len(row))] for row in a]
+    gone = [[x if t % 9 != 4 else None for t, x in enumerate(row)] for row in a]
+    assert judge(gone, mask=mask).ok
+    short = judge([a[0][:-1], *a[1:]])
+    assert short.status == "FAIL" and "processed for" in str(short)
+    assert "different sample counts" in str(judge(a[1:]))
 
 
 def test_limits_come_from_healthy_runs_of_one_environment(tmp_path):
@@ -695,7 +867,8 @@ def test_limits_come_from_healthy_runs_of_one_environment(tmp_path):
     assert gate.max_p99 == pytest.approx(1.5 * worst(healthy, "p99"))
     assert gate.max_tail_rate == pytest.approx(3 / least)  # no gap that large was seen
     assert gate.max_gap == pytest.approx(math.log(4)) and gate.environment == "cpu bf16"
-    assert (gate.min_tokens, gate.min_prompts) == (256, 1)
+    assert (gate.min_tokens, gate.min_prompts, gate.runs) == (256, 8, ())
+    assert gate.longest == max(row.prompt + len(row.mask) for run in healthy for row in run.rows)
     assert all(parity.check(trace(*scores(seed=s), evidence=here), gate=gate).ok for s in range(9))
     gate.save(tmp_path / "healthy.json")
     assert parity.Gate.load(tmp_path / "healthy.json") == gate
@@ -711,6 +884,59 @@ def test_limits_come_from_healthy_runs_of_one_environment(tmp_path):
     c[2][30:60] = [x - 2 for x in a[2][30:60]]
     with pytest.raises(ValueError, match="cannot calibrate"):
         parity.calibrate([trace(a, c, ids, prompts, evidence=here)])
+
+
+def test_limits_do_not_judge_the_runs_they_come_from():
+    def run(seed, **change):
+        return trace(*scores(seed=seed), evidence=replace(EVIDENCE, environment="x", **change))
+
+    gate = parity.calibrate([run(0, run_id="b"), run(1, run_id="a"), run(2)])
+    assert gate.runs == ("a", "b")
+    result = parity.check(run(0, run_id="b"), gate=gate)
+    assert (result.status, result.next_probe) == ("UNKNOWN", "calibrate_on_healthy_runs")
+    assert "taken from this very run" in str(result)
+    assert parity.check(run(0, run_id="c"), gate=gate).ok and parity.check(run(3), gate=gate).ok
+
+
+def test_limits_taken_at_short_lengths_are_said_to_be():
+    a, c, ids, prompts = scores()
+    longest = max(len(x) + len(y) for x, y in zip(prompts, ids, strict=True))
+    for size, said in ((longest / 2, False), (longest / 2 - 1, True)):
+        gate = replace(GATE, longest=math.ceil(size))
+        result = check(a, c, ids, prompts, gate=gate)
+        note = f"the limits come from up to {gate.longest} tokens in a row, the longest here has "
+        assert result.ok and ((note + str(longest)) in result.note) == said, result
+    # Padding is no length, and twice as long is not yet longer.
+    wide = [
+        [[*row, *[fill] * 500] for row in rows] for rows, fill in ((a, 0.0), (c, 0.0), (ids, 0))
+    ]
+    mask = [[1] * len(row) + [0] * 500 for row in ids]
+    assert trace(*wide, prompts, mask=mask).longest == longest
+    four = parity.from_arrays(rollout=[[-1.0] * 4], actor=[[-1.1] * 4], prompts=[[5] * 6])
+    for size, said in ((5, False), (4, True)):
+        result = parity.check(four, gate=replace(GATE, longest=size))
+        assert ("the limits come from" in result.note) == said
+
+
+def test_every_response_names_its_first_and_its_largest_gap():
+    a, c, ids, prompts = scores()
+    c[3][5], c[3][9], c[3][2] = a[3][5] - 1, a[3][9] - 3, a[3][2] - 0.5
+    result = check(a, c, ids, prompts)
+    assert result.responses["3"] == {
+        "first_beyond": 5, "largest_at": 9, "largest": pytest.approx(-3),
+    }  # fmt: skip
+    assert set(result.responses) == {str(i) for i in range(16)}
+    assert result.responses["0"]["first_beyond"] is None
+    assert result.as_dict()["responses"]["3"]["largest_at"] == 9
+    # Without limits a doubled probability counts, and what is no score never does.
+    c[4][6], c[5][0] = a[4][6] - 0.7, -math.inf
+    c[4][3] = a[4][3] - 0.69
+    bare = check(a, c, ids, prompts, gate=None).responses
+    assert bare["4"]["first_beyond"] == 6 and abs(bare["5"]["largest"]) < 0.2
+    c = scores()[1]
+    early = parity.check(trace(a, c, ids, prompts), gate=GATE, before=trace(a, a, ids, prompts))
+    assert early.metrics["before the update"].largest == 0
+    assert "before the update" not in result.metrics
 
 
 def test_a_bucket_may_have_any_name():
@@ -740,6 +966,14 @@ def test_the_exported_result_is_plain_json():
     data = json.loads(json.dumps(result.as_dict()))
     assert data["status"] == "FAIL" and data["first"] == {"0": 0}
     assert data["gate"]["max_p99"] == GATE.max_p99 and data["metrics"]["all tokens"]["tokens"]
+    assert data["evidence"] == {  # what was recorded and nothing else
+        "rollout_revision": "17", "actor_revision": "17", "source": "frozen_recompute",
+        "inputs_matched": True, "raw_t1_unfiltered": True,
+    }  # fmt: skip
+    evidence = parity.Evidence(environment="cpu", bitwise=False)
+    result = parity.check(trace(a, c, ids, prompts, evidence=evidence), gate=GATE)
+    recorded = {"source": "unknown", "environment": "cpu", "bitwise": False}
+    assert result.as_dict()["evidence"] == recorded
 
 
 def test_the_side_is_read_from_enough_tokens():
@@ -795,20 +1029,25 @@ def test_a_sampled_end_token_outside_the_mask_is_a_defect():
     padded = [[[*row, 0.0, 0.0] for row in side] for side in (a, c)]
     tokens = [[*row, 0, 0] for row in ids]
     assert parity.check(trace(*padded, tokens, prompts, **whole), gate=GATE).ok
-    for i in (2, 5):
-        mask[i][-1], c[i][-1] = 0, 0.0
-    result = parity.check(trace(a, c, ids, prompts, mask=mask), gate=GATE)
-    assert result.status == "FAIL" and result.next_probe == "fix_response_mask", result
-    found = [f for f in result.findings if f.check == "parity_mask"]
-    assert [f.position for f in found] == [
-        f"sample={i} response_token={len(ids[i]) - 1}" for i in (2, 5)
-    ]
-    assert {(f.expected, f.observed) for f in found} == {(1, 0)}
+    # The trainer never scored them. One or two may still be tokens that a rule rejected.
+    for lost, status in (((2, 5), "UNKNOWN"), ((0, 2, 4, 5), "FAIL")):
+        short, theirs = without_ends(ids, lost), [list(row) for row in c]
+        for i in lost:
+            theirs[i][-1] = 0.0
+        result = parity.check(trace(a, theirs, ids, prompts, mask=short), gate=GATE)
+        assert (result.status, result.next_probe) == (status, "fix_response_mask"), result
+        found = [f for f in result.findings if f.check == "parity_mask"]
+        assert [f.position for f in found] == [
+            f"sample={i} response_token={len(ids[i]) - 1}" for i in lost
+        ]
+        assert {(f.expected, f.observed) for f in found} == {(1, 0)}
+        said = "never trained to end here" if status == "FAIL" else "the trainer holds no score of"
+        assert all(said in f.reason for f in found)
     # Tokens dropped in many places are what a rejection rule leaves behind.
-    mask[3][4] = mask[3][9] = 0
+    mask = without_ends(ids, (2, 5), (3, 4), (3, 9))
     result = parity.check(trace(a, c, ids, prompts, mask=mask), gate=GATE)
     assert result.ok and "leaves out 4 tokens the engine scored" in result.note, result
-    assert "pass the mask from before it" in result.note
+    assert "and the verdict holds with them" in result.note
     # What an engine writes where it scored nothing says nothing about the mask.
     a, c, ids, prompts = scores(responses=8, tokens=100)
     mask = [[1] * len(row) for row in ids]
@@ -818,8 +1057,158 @@ def test_a_sampled_end_token_outside_the_mask_is_a_defect():
     mask[6][-1] = mask[7][-1] = 0
     result = parity.check(trace(a, c, ids, prompts, mask=mask), gate=GATE)
     assert result.ok and not result.note, result
-    mask[7] = [0] * len(mask[7])  # nor does a response that was removed as a whole
-    assert not parity.check(trace(a, c, ids, prompts, mask=mask), gate=GATE).note
+
+
+def without_ends(ids, rows, *more):
+    """A mask that leaves out the last token of these rows, and of row i the positions of more."""
+    gone = {(i, len(ids[i]) - 1) for i in rows} | set(more)
+    return [[int((i, t) not in gone) for t in range(len(row))] for i, row in enumerate(ids)]
+
+
+def test_a_rule_that_rejects_an_end_token_is_told_from_a_short_mask():
+    a, c, ids, prompts = scores()
+
+    def judge(mask, actor=c):
+        result = parity.check(trace(a, actor, ids, prompts, mask=mask), gate=GATE)
+        return result, [f.position for f in result.findings if f.check == "parity_mask"]
+
+    # No rule rejects a token that both sides score alike, not even a single one.
+    result, places = judge(without_ends(ids, [4]))
+    assert (result.status, result.next_probe) == ("FAIL", "fix_response_mask"), result
+    assert places == [f"sample=4 response_token={len(ids[4]) - 1}"]
+    # Far off, one alone can be a rejected token. Three of three are none.
+    far = [[*row[:-1], x[-1] - 1.0] for row, x in zip(c, a, strict=True)]
+    result, places = judge(without_ends(ids, [4]), far)
+    assert not places and "leaves out 1 tokens the engine scored" in result.note, result
+    result, places = judge(without_ends(ids, [4, 7, 9]), far)
+    assert result.status == "FAIL" and len(places) == 3, result
+    # Responses a rule removed as a whole say nothing about where the others end.
+    whole = [
+        [0] * len(row) if i == 5 else row for i, row in enumerate(without_ends(ids, range(16)))
+    ]
+    result, places = judge(whole)
+    assert result.status == "FAIL" and len(places) == 15, result
+    # Each turn of a conversation has an end of its own, an observation follows it.
+    a = [[0.0 if 18 <= t < 24 else x for t, x in enumerate(row)] for row in a]
+    seen = [(i, t) for i in range(16) for t in range(17, 24)]
+    result, places = judge(without_ends(ids, range(16), *seen))
+    assert result.status == "FAIL" and len(places) == 32, result
+    assert places[:2] == [
+        "sample=0 response_token=17",
+        f"sample=0 response_token={len(ids[0]) - 1}",
+    ]
+    # One token of tool output is enough to end a turn. One token before the lost one is not a turn.
+    a = [[0.0 if t == 18 else x for t, x in enumerate(row)] for row in scores()[0]]
+    seen = [(i, t) for i in range(16) for t in (17, 18)]
+    result, places = judge(without_ends(ids, [], *seen))
+    assert result.status == "FAIL" and len(places) == 16, result
+    a = scores()[0]
+    a[4][17] = a[4][19] = 0.0
+    result, places = judge(without_ends(ids, [], *((4, t) for t in (17, 18, 19))))
+    assert result.ok and not places and "leaves out 1 tokens" in result.note, result
+    # A token elsewhere, or two in a row, is no end that got lost.
+    for more in ((3, 10), (4, len(ids[4]) - 2)):
+        result, places = judge(without_ends(ids, [4], more))
+        assert not places and "leaves out 2 tokens the engine scored" in result.note, result
+
+
+@pytest.mark.parametrize(("off", "status"), [(0.04, "FAIL"), (-0.04, "FAIL"), (0.06, "PASS")])
+def test_an_end_both_sides_score_alike_was_not_rejected(off, status):
+    a, c, ids, prompts = scores(responses=8, tokens=100)
+    for i in range(8):
+        a[i][-1] = -0.8 - i / 100
+        c[i][-1] = a[i][-1] + off
+    for lost in ([3], [3, 5]):
+        case = trace(a, c, ids, prompts, mask=without_ends(ids, lost))
+        result = parity.check(case, gate=GATE)
+        assert result.status == status, result
+        assert [f.check for f in result.findings if f.status == "FAIL"] == [
+            "parity_mask" for _ in lost if status == "FAIL"
+        ]
+
+
+def test_an_engine_may_fill_what_it_did_not_score_with_any_number():
+    a, c, ids, prompts = scores()
+
+    def left_out(*values, at=((2, 5),)):
+        """How many tokens count as sampled when the mask leaves out these, from there on."""
+        ours, gone = [list(x) for x in a], []
+        for i, start in at:
+            ours[i][start : start + len(values)] = values
+            gone += [(i, start + k) for k in range(len(values))]
+        case = trace(ours, c, ids, prompts, mask=without_ends(ids, [], *gone))
+        note = parity.check(case, gate=GATE).note
+        return int(note.split("leaves out ")[1].split()[0]) if note else 0
+
+    assert left_out(-0.25, -0.35) == 2 and left_out(-0.25) == 1
+    # One number at half of these tokens is a filler, unless it is there only once.
+    assert left_out(-0.25, -0.25) == 0 and left_out(-0.1, -0.25, -0.2, -0.25) == 2
+    assert left_out(-0.1, -0.25, -0.2, -0.25, -0.3) == 5
+    # So is one that comes three times in a row, however many others there are.
+    assert left_out(-0.1, -0.2, -0.3, -0.4, -0.25, -0.25, -0.25) == 4
+    assert left_out(-0.25, -0.25, -0.1, -0.2, -0.25, -0.3, -0.4) == 7
+    # Not across a token that the mask keeps, nor from one response to the next.
+    ends = [(i, len(ids[i]) - 1) for i in range(3)]
+    ours = [[*row[:-1], -0.25] if i < 3 else list(row) for i, row in enumerate(a)]
+    for t in (3, 5, 7, 9, 11):
+        ours[4][t] = -0.25 if t < 9 else -t / 10
+    spots = [(4, t) for t in (3, 5, 7, 9, 11)] + [(5, 3 * t) for t in range(1, 9)]
+    case = trace(ours, c, ids, prompts, mask=without_ends(ids, range(3), *spots))
+    assert f"leaves out {len(ends) + len(spots)} tokens" in parity.check(case, gate=GATE).note
+
+
+def test_a_score_the_trainer_repeats_where_the_mask_ends_is_a_filler():
+    """What a loss writes where it does not train says nothing, so such tokens count as far off."""
+    a, c, ids, prompts = scores()
+    spots = [(i, 10 + 3 * i) for i in range(6)]
+    strict = replace(GATE, max_gap=5.0)
+
+    def judge(*values):
+        theirs = [list(row) for row in c]
+        for (i, t), value in zip(spots, values, strict=False):
+            theirs[i][t] = a[i][t] + value if value else 0.0
+        mask = without_ends(ids, [], *spots[: len(values)])
+        return parity.check(trace(a, theirs, ids, prompts, mask=mask), gate=strict)
+
+    near = judge(0.001, -0.002, 0.003)
+    assert near.ok and "the verdict holds with them" in near.note, near
+    assert judge(0.3, -0.4, 0.2).ok  # measured, and within the limits
+    for zeroed in (judge(0.0, 0.0, 0.0), judge(0.0, 0.001, 0.002)):
+        assert (zeroed.status, zeroed.next_probe) == ("UNKNOWN", "complete_the_capture"), zeroed
+        assert "With them this case does not pass" in str(zeroed)
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+@pytest.mark.parametrize("filler", [None, 0.0])
+def test_what_rejection_left_out_counts_against_a_pass(level, filler):
+    """verl's rollout correction masks what disagrees most, and what is left always agrees."""
+    a, c, ids, prompts = scores(responses=24, tokens=80)
+    sound = parity.check(trace(a, c, ids, prompts), gate=GATE)
+    ours, theirs = mismatch(a, c, 1.0, every=9)
+    gone = [
+        [level == "token" and abs(y - x) > 0.5 for x, y in zip(*rows, strict=True)]
+        for rows in zip(ours, theirs, strict=True)
+    ]
+    if level == "sequence":  # two thirds of the responses are dropped as a whole
+        ours, theirs = [[*x] for x in a], [[*x] for x in c]
+        for i in range(16):
+            theirs[i] = [x - 1 for x in ours[i]]
+            gone[i] = [True] * len(ours[i])
+    before = trace(ours, theirs, ids, prompts)
+    assert sound.ok and parity.check(before, gate=GATE).status == "FAIL"
+    mask = [[int(not x) for x in row] for row in gone]
+    if filler is not None:  # a loss that multiplies by the mask leaves zeros behind
+        theirs = [
+            [filler if x else y for x, y in zip(*rows, strict=True)]
+            for rows in zip(gone, theirs, strict=True)
+        ]
+    result = parity.check(trace(ours, theirs, ids, prompts, mask=mask), gate=GATE)
+    assert (result.status, result.next_probe) == ("UNKNOWN", "complete_the_capture"), result
+    assert "pass the mask from before it" in str(result)
+    # Where both sides agree on what was left out, the verdict stands.
+    calm = trace(a, c, ids, prompts, mask=mask)
+    result = parity.check(calm, gate=GATE)
+    assert result.ok and "the verdict holds with them" in result.note, result
 
 
 def test_a_few_placeholders_do_not_pass_as_noise():

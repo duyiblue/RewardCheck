@@ -119,6 +119,25 @@ def test_both_dumps_pair_up_and_complete_the_evidence(tmp_path):
     ), result
 
 
+def test_stored_responses_replayed_to_the_trainer_are_the_same_case(tmp_path):
+    from slime.observability.rollout_data_utils import load_debug_rollout_data
+
+    samples, actor = rollout(drop=(5,))
+    first, again = tmp_path / "first", tmp_path / "again"
+    first.mkdir()
+    again.mkdir()
+    was = parity.from_slime(*dump(first, samples, actor), evidence=SAID)
+    # What --load-debug-rollout-data does with the file --dump-details wrote.
+    stored = load_debug_rollout_data(str(first / "rollout_{rollout_id}.pt"), rollout_id=0)
+    moved = [scores - 1.5 * (i % 3 == 0) for i, scores in enumerate(actor)]
+    now = parity.from_slime(*dump(again, stored, moved), evidence=SAID)
+    assert not now.problems and now.evidence == was.evidence and now.evidence.routes
+    for one, two in zip(was.rows, now.rows, strict=True):
+        assert (one.key, one.tokens, one.context) == (two.key, two.tokens, two.context)
+        assert (one.mask, one.rollout) == (two.mask, two.rollout)
+    assert parity.check(was, gate=GATE).ok and parity.check(now, gate=GATE).status == "FAIL"
+
+
 def test_defects_between_the_two_dumps(tmp_path):
     samples, actor = rollout()
 

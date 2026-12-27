@@ -8,6 +8,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
+from itertools import product
 from typing import Any, NamedTuple
 
 from ..gae import _is_num, _plain
@@ -16,6 +17,7 @@ from .capture import Row, Trace, place
 
 Spot = tuple[int, int]  # row index and response token
 Scores = dict[Spot, float]
+Pairs = Sequence[tuple[float, float]]
 CLUSTER = 8  # tokens inside one response are correlated, fewer than this is no pattern
 CHANCE = 1e-4  # blame something only when chance would produce it less often than this
 LEVELS = (0.05, 0.2, 0.7)  # gaps from the noise of a healthy stack up to a doubled probability
@@ -26,6 +28,10 @@ RECORD = "compare_score_definition_first_token_and_cache"
 ALIGN = "fix_token_or_row_alignment"
 INVALID = "fix_invalid_scores"
 PREFILL = "fix_prefill_scoring"
+OTHER = -1  # in a shared copy, the ID of any token but the one that was sampled
+# Formats that keep fewer digits, by their significant bits or their decimal places.
+GRIDS = (("bfloat16", 8, 0), ("float16", 11, 0), *((f"{n} decimals", 0, n) for n in range(2, 7)))
+CUTS: tuple[Callable[[float], int], ...] = (round, math.floor, math.ceil)
 
 
 def chance(hits: int, total: int, rate: float) -> float:
@@ -44,24 +50,69 @@ def copied(rows: Sequence[Row]) -> str:
 
     A token that is almost certain says nothing, rounding makes it the same number on both sides.
     """
-    whole, values, most = 0, set[float](), 0  # responses that agree at every token
-    rest = Counter[bool]()  # whether the tokens of the others agree
-    for row in rows:
-        kept = zip(row.rollout, row.actor, row.mask, strict=True)
-        pairs = [(a, c) for a, c, keep in kept if keep and min(a, c) < -1e-3]
-        same = [a == c or struct.pack("f", a) == struct.pack("f", c) for a, c in pairs]
-        if all(same):
-            whole, most = whole + 1, max(most, len(same))
-            values.update(a for a, _ in pairs)
-        else:
-            rest.update(same)
-    # Some stacks agree on most tokens. One copied response stands out where the others do not.
-    if len(values) < 2 or (rest and (most < 2 * CLUSTER or rest[True] > rest[False])):
-        return ""
+    telling = [
+        [
+            (a, c)
+            for a, c, keep in zip(row.rollout, row.actor, row.mask, strict=True)
+            if keep and is_score(a) and is_score(c) and min(a, c) < -1e-3
+        ]
+        for row in rows
+    ]
+    kept = [own for own in telling if own]
+    pairs = [pair for own in kept for pair in own]
+    whole = [own for own in kept if all(map(_identical, own))]
+    values, equal = {a for own in whole for a, _ in own}, sum(map(_identical, pairs))
+    if len(values) >= 2 and (len(whole) == len(kept) or _stand_out(kept, whole)):
+        text = f"the scores of {len(whole)} of {len(rows)} responses are bit-identical"
+    elif len(pairs) >= 4 * CLUSTER and equal >= 0.97 * len(pairs):
+        text = f"{equal} of {len(pairs)} scores are bit-identical"
+    else:
+        return _shortened(pairs)
     return (
-        f"the scores of {whole} of {len(rows)} responses are bit-identical, which is what a copy "
-        "looks like: declare bitwise=True if this stack promises it"
+        f"{text}, which is what a copy looks like: declare bitwise=True if this stack promises it"
     )
+
+
+def _identical(pair: tuple[float, float]) -> bool:
+    a, c = pair
+    return a == c or struct.pack("f", a) == struct.pack("f", c)
+
+
+def _stand_out(kept: Sequence[Pairs], whole: Sequence[Pairs]) -> bool:
+    """Whether more responses agree in full than the agreement of all the others explains.
+
+    Some stacks agree on most tokens, and then this says nothing.
+    """
+    others = [own for own in kept if not all(map(_identical, own))]
+    equal, total = sum(sum(map(_identical, own)) for own in others), sum(map(len, others))
+    if sum(map(len, whole)) < 2 * CLUSTER or 2 * equal > total:
+        return False
+    rate = (equal + 1) / (total - len(others) + 1)  # each of them holds one that differs
+    odds = [rate ** len(own) for own in kept]
+    return chance(len(whole), len(odds), sum(odds) / len(odds)) < CHANCE
+
+
+def _shortened(pairs: Pairs) -> str:
+    """Whether one side is the other with fewer digits, rounded or cut off alike everywhere."""
+    spare = 0.03 * len(pairs)
+    for side, other in (("trainer", "engine"), ("engine", "trainer")):
+        both = pairs if side == "trainer" else [(c, a) for a, c in pairs]
+        if len({rough for _, rough in both}) < 2 * CLUSTER:
+            continue
+        for (name, bits, places), cut in product(GRIDS, CUTS):
+            misses = 0
+            for fine, rough in both:
+                step = 2.0 ** (math.frexp(fine)[1] - bits) if bits else 10.0**-places
+                # Decimals may have been stored in float32 again, the binary formats are exact.
+                off = abs(rough / step - cut(fine / step))
+                misses += off > (0 if bits else 1e-7 * abs(fine / step))
+                if misses > spare:
+                    break
+            else:
+                text = f"{len(pairs) - misses} of {len(pairs)} scores of the {side} are the "
+                text += f"{other}'s in {name}. A copy looks like this, or a measurement that was "
+                return text + "rounded before it was saved: record both in full precision"
+    return ""
 
 
 def _mean(gaps: Sequence[float]) -> tuple[float, bool]:
@@ -326,23 +377,28 @@ def _read(trace: Trace, given: Mapping[str, Any] | None, side: str) -> tuple[Sco
             findings.append(Finding("UNKNOWN", f"parity_{side}", spot, reason="unknown sample"))
             continue
         row, own = trace.rows[i], dict[Spot, float]()
-        if side == "prefill" and row.tokens is None:
-            reason = "token IDs were not kept, so prefill scores cannot be matched"
-        elif not isinstance(listed, (list, tuple)) or len(listed) != len(row.mask):
+        if not isinstance(listed, (list, tuple)) or len(listed) != len(row.mask):
             size = len(listed) if isinstance(listed, (list, tuple)) else "no"
             reason = f"the {side} has {size} scores for {len(row.mask)} response tokens"
         elif side == "prefill" and not all(
             isinstance(x, (list, tuple)) and len(x) == 2 for x in listed
         ):
             reason = "the prefill needs a (score, token ID) pair for every response token"
+        elif (
+            side == "prefill" and not row.tokens and any(x[1] not in (None, OTHER) for x in listed)
+        ):
+            reason = "token IDs were not kept, so prefill scores cannot be matched"
         else:
             bad = []
             for t in (t for t, kept in enumerate(row.mask) if kept):
                 x, token = listed[t] if side == "prefill" else (listed[t], None)
                 if _is_num(x) and not is_score(x):
                     bad.append((t, x))
-                elif side == "prefill" and row.tokens and token != row.tokens[t]:
-                    reason, spot = f"scored token {token}, not {row.tokens[t]}", place(row.key, t)
+                elif token != (row.tokens[t] if side == "prefill" and row.tokens else None):
+                    reason, spot = (
+                        "the prefill does not name the token sampled here",
+                        place(row.key, t),
+                    )
                     break
                 elif not _is_num(x):
                     reason, spot = f"no score from the {side} here", place(row.key, t)
@@ -355,6 +411,10 @@ def _read(trace: Trace, given: Mapping[str, Any] | None, side: str) -> tuple[Sco
             findings.append(Finding("UNKNOWN", f"parity_{side}", spot, reason=reason))
         else:
             scores |= own
+    if len(scores) >= 2 * CLUSTER and len(values := set(scores.values())) == 1:
+        reason = f"every score of the {side} is {values.pop():g}, a placeholder and no measurement"
+        findings.append(Finding("UNKNOWN", f"parity_{side}", reason=reason))
+        scores = {}
     return scores, findings
 
 
@@ -373,7 +433,8 @@ def again(
     c2, three = _read(trace, actor_again, "trainer")
     wrong = [(finding, PREFILL) for finding in (*one, *two)]
     wrong += [(finding, "collect_frozen_recompute") for finding in three]
-    return {"A/B": (a, b), "B/C": (b, c), "B/B": (b, b2), "C/C": (c, c2)}, wrong
+    any_b = b2 | b  # the second prefill may cover other responses than the first
+    return {"A/B": (a, any_b), "B/C": (any_b, c), "B/B": (b, b2), "C/C": (c, c2)}, wrong
 
 
 def triage(

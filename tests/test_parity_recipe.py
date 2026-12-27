@@ -2,8 +2,11 @@ import gzip
 import json
 import math
 import random
+import shlex
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from statistics import median
 from types import SimpleNamespace
 
 import pytest
@@ -11,9 +14,10 @@ from parity_data import EVIDENCE, GATE, mismatch, scores, trace
 
 from rewardcheck import Finding, Report, parity
 from rewardcheck.grpo import check_arrays
-from rewardcheck.parity.compare import Stats
+from rewardcheck.parity.capture import effective
+from rewardcheck.parity.correction import _named
 from rewardcheck.parity.recipe import apply, missing
-from rewardcheck.parity.trials import _worse
+from rewardcheck.parity.trials import _answers, _beyond, _repeated, _reused, _worse
 
 FIXTURES = Path(__file__).parent / "fixtures"
 VERL = ["actor_rollout_ref.rollout.temperature=1.0", "model_engine=megatron"]
@@ -22,14 +26,21 @@ ON = [
     "actor_rollout_ref.actor.megatron.router_replay.mode=R3",
 ]
 FIXED = {"fixed_case": "step17", "routes": "sha256:ab", "environment": "8xH100 bf16"}
+BAD_WEIGHT = Report((Finding("FAIL", "correction_weight"),))
 
 
 RECORD = [ON[0], "actor_rollout_ref.actor.megatron.router_replay.mode=disabled"]
 
 
-def run(run_id, recipe_id, size=0.0, seed=0, phase=0, every=3, **change):
-    """A capture whose trainer scores belong to other weights by this much."""
+def run(run_id, recipe_id, size=0.0, seed=0, phase=0, every=3, wide=0, own=0, **change):
+    """A capture whose trainer scores belong to other weights by this much.
+
+    wide makes the prompts longer, own answers the same prompts with other responses.
+    """
     a, c, ids, prompts = scores(responses=8, tokens=80, seed=seed)
+    prompts = [[7] * wide + row for row in prompts]
+    if own:
+        a, c, ids, _ = scores(responses=8, tokens=80, seed=1000 * own + seed)
     a, c = mismatch(a, c, size, phase, every)
     evidence = replace(EVIDENCE, run_id=run_id, recipe_id=recipe_id, **(FIXED | change))
     return trace(a, c, ids, prompts, evidence=evidence)
@@ -45,14 +56,17 @@ def trio(**change):
 
 
 def fresh(run_id, recipe_id, seed, size=0.0, **change):
-    return run(run_id, recipe_id, size, seed, fixed_case=run_id, routes=None, **change)
+    """A run on new prompts. With the recipe it answers them again and holds the experts."""
+    replayed = recipe_id == "r3"
+    change = {"routes": f"sha256:{run_id}" if replayed else None, "own": int(replayed), **change}
+    return run(run_id, recipe_id, size, seed, fixed_case=run_id, **change)
 
 
 def validation(**change):
     data = {
         "holdout": {
             "short": (fresh("h1", "base", 11, 1.0), fresh("h2", "r3", 11)),
-            "long": (fresh("h3", "base", 12, 1.0), fresh("h4", "r3", 12)),
+            "long": (fresh("h3", "base", 12, 1.0, wide=90), fresh("h4", "r3", 12, wide=90)),
         },
         "production_batch": True,
         "after_update": fresh("h5", "r3", 13, rollout_revision="18", actor_revision="18"),
@@ -60,6 +74,7 @@ def validation(**change):
         "weights_changed": True,
         "loss_inputs": Report((Finding("PASS", "advantage"),)),
         "tokens_per_s": {"original": 100.0, "recipe": 97.0},
+        "equal_work": True,
         "peak_gib": 70.0,
     }
     return parity.Validation(**(data | change))
@@ -226,7 +241,11 @@ def test_a_recipe_is_certified_only_when_everything_holds():
         ({"weights_changed": False}, "FAIL", "not shown: the update changed the weights"),
         ({"loss_inputs": None}, "UNKNOWN", "not shown: the loss inputs"),
         ({"loss_inputs": Report(())}, "UNKNOWN", "not shown: the loss inputs"),
-        ({"loss_inputs": Report((Finding("FAIL", "x"),))}, "FAIL", "not shown: the loss inputs"),
+        ({"loss_inputs": BAD_WEIGHT}, "FAIL", "not shown: the loss inputs"),
+        # A pass of something else says nothing about the loss.
+        ({"loss_inputs": Report((Finding("PASS", "lunch"),))}, "UNKNOWN", "not shown: the loss"),
+        ({"loss_inputs": Report((Finding("PASS", "parity"),))}, "UNKNOWN", "not shown: the loss"),
+        ({"equal_work": None}, "UNKNOWN", "not shown: both were timed at equal work"),
         ({"tokens_per_s": None}, "UNKNOWN", "original and recipe not measured"),
         ({"tokens_per_s": {"original": 9.0}}, "UNKNOWN", "original and recipe not measured"),
         ({"tokens_per_s": [97, 100]}, "UNKNOWN", "original and recipe not measured"),
@@ -290,7 +309,7 @@ def test_a_holdout_must_be_new_and_must_hold_in_every_bucket():
     reused = judge(short=(fresh("h1", "base", 0, 1.0), fresh("h2", "r3", 0)))
     assert "some prompts were used before" in str(reused)
     unlike = judge(short=(good["short"][0], fresh("h2", "r3", 14)))
-    assert "answered different prompts" in str(unlike)
+    assert "did not answer the same prompts" in str(unlike)
     repeated = judge(short=(good["short"][0], fresh("r2", "r3", 11)))
     assert "not a run of its own" in str(repeated)
     swapped = judge(short=(fresh("h1", "r3", 11), fresh("h2", "r3", 11)))
@@ -305,6 +324,99 @@ def test_a_holdout_must_be_new_and_must_hold_in_every_bucket():
     split = (Finding("FAIL", "parity_input", reason="the two sides read different prompts"),)
     unread = judge(short=(replace(good["short"][0], problems=split), good["short"][1]))
     assert "the original could not be judged: the two sides read different" in str(unread)
+
+
+def test_a_holdout_holds_its_own_answers_to_the_same_questions():
+    good = validation().holdout
+
+    def judge(**change):
+        decision = certify(holdout={**good, **change})
+        assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+        return str(decision)
+
+    was, now = good["short"]
+    # Every prompt is there, but the recipe answered one of them twice and another never.
+    twice = [replace(row, context=now.rows[0].context) if i == 1 else row
+             for i, row in enumerate(now.rows)]  # fmt: skip
+    assert "same prompts as often" in judge(short=(was, replace(now, rows=tuple(twice))))
+    more = replace(now, rows=(*now.rows, replace(now.rows[0], key="8")))
+    assert "same prompts as often" in judge(short=(was, more))
+    # The recipe's run scores what the original generated, so nothing ran at all.
+    copy = fresh("h2", "r3", 11, own=0)
+    assert "holdout_short holds the engine scores of an earlier run" in judge(short=(was, copy))
+    blank = fresh("h2", "r3", 11, routes=None)
+    assert "holds no complete record of the experts to replay" in judge(short=(was, blank))
+    part = fresh("h2", "r3", 11, routes="sha256:cd layers=2/4")
+    assert "holds experts of other layers than the case" in judge(short=(was, part))
+    # The same lengths twice are no test of long prompts.
+    same = fresh("h3", "base", 12, 1.0), fresh("h4", "r3", 12)
+    short, long = (median(len(row.context) for row in run.rows) for run in (was, same[0]))
+    said = f"holdout_long half of the short prompts have {short:g} tokens or more, of the long "
+    assert f"{said}ones {long:g}" in judge(long=same) and short > long
+    # Nor does it help to leave out how long the short ones are.
+    unsaid = replace(was, rows=tuple(replace(row, prompt=None) for row in was.rows))
+    assert said in judge(short=(unsaid, now), long=same)
+    level = [
+        replace(run, rows=tuple(replace(row, context=(*row.context, 7)[-9:]) for row in run.rows))
+        for run in (was, now, *same)
+    ]  # fmt: skip
+    text = "half of the short prompts have 9 tokens or more, of the long ones 9"
+    assert text in judge(short=level[:2], long=level[2:])
+    empty = replace(was, rows=())
+    assert "holdout_short the original could not be judged" in judge(short=(empty, now))
+    alone = certify(limits={"buckets": ("long",)})
+    assert alone.label == "COMPATIBLE_ON_PROBES", alone
+
+
+def test_answers_of_an_earlier_run_are_recognized():
+    def judge(late):
+        decision = certify(after_update=late)
+        assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+        return str(decision)
+
+    moved = {"rollout_revision": "18", "actor_revision": "18"}
+    good, stale = fresh("h5", "r3", 13, **moved), run("h5", "r3", **moved)
+    assert certify(after_update=good).ok
+    # Padding or an observation behind the answer changes none of its scores.
+    for behind in (0.0, math.nan):
+        wider = [
+            replace(r, mask=(*r.mask, False), rollout=(*r.rollout, behind), tokens=(*r.tokens, 0),
+                    actor=(*r.actor, behind))
+            for r in stale.rows
+        ]  # fmt: skip
+        assert "earlier run in 8 of 8 responses" in judge(replace(stale, rows=tuple(wider)))
+    mixed = (*good.rows[:5], stale.rows[5], *good.rows[6:])
+    assert "earlier run in 1 of 8 responses" in judge(replace(good, rows=mixed))
+
+
+def test_a_likely_answer_may_come_twice():
+    def capture(*nats):  # an engine draws an answer of so many nats again with odds of exp(-nats)
+        rows = [[-x / 4] * 4 for x in nats]
+        return trace(rows, rows)
+
+    known = set(_answers(capture(0.1, 2.0, 12.0)))
+    assert not _reused(capture(0.1, 2.0, 3.0, 4.0), known)
+    assert _reused(capture(12.0, 3.0, 4.0, 5.0), known) == 1
+    assert _reused(capture(0.1, 2.0, 12.0), known) == 3
+    # Among very many responses even an unlikely one can repeat.
+    assert not _reused(capture(12.0, *range(20, 520)), known)
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"bitwise": True}, "declares bitwise=True, the case bitwise=None"),
+        ({"raw_t1_unfiltered": None, "transform": "top_p=0.9"}, "declares transform=top_p=0.9"),
+        ({"raw_t1_unfiltered": None, "transform": "x"}, "raw_t1_unfiltered=None, the case raw_t1"),
+        ({"routes": "sha256:ab"}, "names the experts of an earlier run"),
+        ({"routes": "sha256:h2"}, "names the experts of an earlier run"),
+    ],
+)
+def test_a_later_run_may_not_promise_what_the_case_does_not(change, said):
+    moved = {"rollout_revision": "18", "actor_revision": "18"}
+    decision = certify(after_update=fresh("h5", "r3", 13, **moved, **change))
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+    assert f"after_update {said}" in str(decision) or said in str(decision), decision
 
 
 def without_prompts(case):
@@ -334,6 +446,31 @@ def test_a_recipe_that_is_worse_than_the_original_is_refused():
     assert "more large gaps than the original" in str(decision)
 
 
+def test_a_recipe_that_widens_every_gap_is_refused():
+    """No gap is large, yet the recipe doubles what was there."""
+    wide = replace(GATE, max_p99=1.2, max_tail_rate=0.2)
+
+    def held(scale):
+        pairs = {}
+        for n, (name, seed) in enumerate((("short", 20), ("long", 21))):
+            was = fresh(f"{name}1", "base", seed, wide=90 * n)
+            now = fresh(f"{name}2", "r3", seed, wide=90 * n)
+            rows = [
+                replace(row, actor=tuple(
+                    min(0.0, a + scale * (c - a))
+                    for a, c in zip(row.rollout, row.actor, strict=True)
+                ))
+                for row in now.rows
+            ]  # fmt: skip
+            pairs[name] = was, replace(now, rows=tuple(rows))
+        return validation(holdout=pairs)
+
+    for scale, label in ((1.0, "COMPATIBLE_ON_PROBES"), (2.5, "KEEP_ORIGINAL")):
+        decision = parity.verify_r3(**trio(), gate=wide, validation=held(scale), max_peak_gib=75)
+        assert decision.label == label, decision
+    assert decision.status == "FAIL" and "widens the gaps, p99 from" in str(decision)
+
+
 def test_a_larger_share_of_gaps_has_to_be_three_standard_errors_larger():
     """The square of that distance is the chi-square of the table of large and small gaps."""
     rng, outcomes = random.Random(8), set()
@@ -342,18 +479,80 @@ def test_a_larger_share_of_gaps_has_to_be_three_standard_errors_larger():
         rate = rng.random() ** 3
         hits = [sum(rng.random() < min(1, rate * k) for _ in range(200)) for k in (1, 1.4)]
         hits = [min(size, round(hit * size / 200)) for hit, size in zip(hits, sizes, strict=True)]
-        runs = [
-            SimpleNamespace(metrics={"all tokens": Stats(size, 0.0, 0.0, hit / size)})
-            for hit, size in zip(hits, sizes, strict=True)
-        ]
+        runs = [[0.7] * hit + [0.5] * (size - hit) for hit, size in zip(hits, sizes, strict=True)]
         (a, b), (m, n) = hits, sizes
         both, total = a + b, m + n
         spread = both * (total - both) * m * n
         square = total * (a * (n - b) - b * (m - a)) ** 2 / spread if spread else 0.0
         worse = b * m > a * n and square > 9
-        assert _worse(*runs) == worse, (hits, sizes, square)
+        assert bool(_worse(*([run] for run in runs), 0.5)) == worse, (hits, sizes, square)
         outcomes.add(worse)
     assert outcomes == {True, False}
+
+
+def test_the_spread_of_a_share_is_that_of_its_responses():
+    """One of two gaps and two of two: 3 of 4 in all, and the mean of 1/2 and 1 varies by 1/16."""
+    assert _beyond([[0.7, 0.1], [0.7, 0.7]], 0.5) == (0.75, 0.0625)
+    assert _beyond([[0.7, 0.1], [], [0.7, 0.7]], 0.5) == (0.75, 0.0625)
+    assert _beyond([[0.7, 0.1]], 0.5) == (0.5, math.inf)
+    # Longer responses count more, as they do in the share itself.
+    share, spread = _beyond([[0.7] * 6, [0.1, 0.7], [0.7]], 0.5)
+    assert share == 8 / 9 and spread == pytest.approx(3 / 2 * (6**2 + 7**2 + 1) / 81**2)
+
+
+def test_a_few_noisy_responses_do_not_make_a_recipe_worse():
+    rng = random.Random(9)
+
+    def batch(size, spread, responses=16):
+        """Gaps whose noise varies from one response to the next, as it does with their text."""
+        scales = [size * math.exp(rng.gauss(0, spread)) for _ in range(responses)]
+        return [[abs(rng.gauss(0, scale)) for _ in range(200)] for scale in scales]
+
+    def verdicts(widened, spread, runs=200):
+        found = Counter()
+        for _ in range(runs):
+            was, now = batch(0.03, spread), batch(0.03 * widened, spread)
+            gaps = sorted(gap for own in was for gap in own)
+            found[_worse(was, now, 1.5 * gaps[3167], gaps[1600])] += 1
+        return found
+
+    # Equal runs. Tokens alone would call one in five worse where the noise varies that much.
+    same = verdicts(1, 0.5)
+    assert same["FAIL"] <= 2 and same["UNKNOWN"] >= 20, same
+    # Twice the noise in all responses is no accident.
+    assert verdicts(2, 0.0) == {"FAIL": 200} and verdicts(2, 0.3)["FAIL"] >= 190
+    # A response alone cannot tell its own noise from the recipe.
+    assert _worse([[0.1] * 90], [[0.9] * 90], 0.5) == "UNKNOWN"
+    calm, loud = [[0.1] * 90] * 8, [[0.1] * 60 + [0.9] * 30] * 8
+    assert _worse(calm, loud, 0.5) == "FAIL" and not _worse(calm, calm, 0.5)
+    assert _worse(calm, [*calm[:6], *loud[:2]], 0.5) == "UNKNOWN"
+    assert _worse(loud, calm, 0.5) == "" and _worse([*calm, []], loud, 0.5) == "FAIL"
+
+
+def test_a_recipe_that_may_be_worse_is_tested_on_new_prompts():
+    wide = replace(GATE, max_p99=1.2, max_tail_rate=0.2)
+
+    def held(size, lost=0.0):
+        """The recipe, with gaps of this size in two of its eight responses."""
+        was, now = fresh("short1", "base", 20), fresh("short2", "r3", 20)
+        rows = list(now.rows)
+        for i, row in enumerate(rows[:2]):
+            scores = enumerate(zip(row.rollout, row.actor, strict=True))
+            scores = [min(0.0, a + size * (c - a)) - lost * (t % 7 == 0) for t, (a, c) in scores]
+            rows[i] = replace(row, actor=tuple(scores))
+        holdout = {**validation().holdout, "short": (was, replace(now, rows=tuple(rows)))}
+        return parity.verify_r3(
+            **trio(), gate=wide, validation=validation(holdout=holdout), max_peak_gib=75
+        )
+
+    assert held(1).label == held(3).label == "COMPATIBLE_ON_PROBES"
+    for change, said in (
+        ((12,), "UNKNOWN holdout_short the recipe widens the gaps, p99 from 0.0593 to 0.322"),
+        ((1, 0.9), "UNKNOWN holdout_short the recipe leaves more large gaps than the original"),
+    ):
+        decision = held(*change)
+        assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+        assert f"{said}, though a few responses may explain it: test new prompts" in str(decision)
 
 
 def moe(options=VERL, framework="verl", **change):
@@ -406,6 +605,30 @@ def test_r3_is_left_out_when_it_cannot_be_the_answer():
         case = moe()
         case = replace(case, context=case.context | {"options": unrecorded})
         assert "it may be on already" in why(case)
+    for listed, text in (
+        ([*VERL, "--config-name=my_run"], "--config-name picks a file"),
+        ([*VERL, "--config-name", "my_run"], "--config-name picks a file"),
+        ([*VERL, "--config-dir=/jobs"], "--config-dir picks a file"),
+        ([*VERL, "--config-path=/jobs/config"], "--config-path picks a file"),
+        ([*VERL, "+experiment=replayed"], "experiment picks a file"),
+        ([*VERL, "actor@actor_rollout_ref.actor=ours"], "ref.actor picks a file"),
+        ([" ".join([*VERL, *ON])], f"{VERL[0]} and others share one entry"),
+        ([VERL[0], f"{VERL[1]} trainer.nnodes=2"], f"{VERL[1]} and others share one entry"),
+        ([*VERL, "actor_rollout_ref.actor.megatron.router_replay={mode:R3}"], "set as a whole"),
+        ([*VERL, "actor_rollout_ref.rollout={temperature:1}"], "set as a whole"),
+    ):
+        told = why(moe(listed))
+        assert "it may be on already" in told and text in told, told
+    for listed, text in (
+        (["--tp 2 --use-rollout-routing-replay"], "--tp and others share one entry"),
+        (["--custom-config-path", "/jobs/run.yaml"], "--custom-config-path picks a file"),
+        (["--megatron-config-path=/jobs/run.yaml"], "--megatron-config-path picks a file"),
+    ):
+        assert text in why(moe(listed, "slime")), listed
+    for script in ("train.py", "/root/slime/train.py"):  # sys.argv as it is
+        assert make(moe([script, "--tp", "2"], "slime")).recipe == ("--use-rollout-routing-replay",)
+    own = ["--config-path=config", "--config-name='ppo_megatron_trainer.yaml'", "hydra/x=y"]
+    assert make(moe([*own, "hydra.run.dir=/x", VERL[0]])).recipe == tuple(ON)
     dense = moe()
     assert "has no experts" in why(replace(dense, context=dense.context | {"moe": False}))
     assert "keep the configuration" in why(replace(run("r0", "base"), context=moe().context))
@@ -446,6 +669,12 @@ def test_a_change_leaves_the_other_options_alone():
     assert not missing(apply(twice, ["mode=R3"]), ["mode=R3"])
 
 
+COST = {
+    "tokens_per_s": {"original": 100, "recipe": 97}, "equal_work": True, "peak_gib": 70,
+    "environment": FIXED["environment"],
+}  # fmt: skip
+
+
 class Cluster:
     """A runner that measures nothing and answers from a table."""
 
@@ -462,7 +691,7 @@ class Cluster:
                 "weights_changed": True,
                 "loss_inputs": checked.loss_inputs,
             },
-            "performance": {"tokens_per_s": {"original": 100, "recipe": 97}, "peak_gib": 70},
+            "performance": dict(COST),
         }
         case = moe()
         near_a = {r.key: list(zip(r.rollout, r.tokens, strict=True)) for r in case.rows}
@@ -483,6 +712,8 @@ class Cluster:
         if isinstance(answer, dict) and "trace" in answer and not answer["trace"].context:
             context = {"options": list(step.options)}
             answer = {**answer, "trace": replace(answer["trace"], context=context)}
+        elif step.name == "performance":
+            answer = {"options": list(step.options), **answer}
         return answer
 
 
@@ -508,6 +739,22 @@ def test_a_plan_is_verified_and_exported(tmp_path):
     assert [t["step"] for t in trials] == [s.name for s in todo.steps]
     assert all(t["state"] == "done" and t["gpu_minutes"] == 2 for t in trials)
     assert trials[3]["options_after"] == [*VERL, *ON] and trials[3]["options_before"] == VERL
+    # Every run keeps what it measured, what was missing, what comes next and its receipt.
+    ran = {t["step"]: t for t in trials}
+    assert ran["prefill"]["next_probe"] == "check_weights_then_compare_layers_and_routing"
+    assert ran["prefill"]["metrics"]["A/B"]["p99"] == 0
+    assert "prefill agrees with the engine" in ran["prefill"]["note"]
+    assert (ran["r3_control"]["run_id"], ran["r3_control"]["status"]) == ("r1", "FAIL")
+    assert ran["r3_control"]["metrics"]["all tokens"]["p99"] > 1 and ran["r3_control"]["findings"]
+    assert ran["r3_replay"]["status"] == "PASS" and ran["r3_replay"]["next_probe"] == ""
+    assert ran["after_update"]["evidence"]["rollout_revision"] == "18"
+    assert ran["after_update"]["receipt"] == {
+        "gpu_minutes": 2, "update_finite": True, "weights_changed": True,
+        "loss_inputs": "PASS [unspecified boundary]\n  PASS advantage",
+    }  # fmt: skip
+    assert ran["holdout_long_recipe"]["receipt"] == {"gpu_minutes": 2, "production_batch": True}
+    assert ran["performance"]["receipt"] == {**COST, "gpu_minutes": 2}
+    assert "metrics" not in ran["performance"]
 
     refused = parity.verify(todo, runner=Cluster(), budget_gpu_minutes=5)
     assert refused.status == "UNKNOWN" and "needs 2 GPU minutes, 1 are left" in str(refused)
@@ -558,6 +805,291 @@ def test_a_trial_that_ran_other_options_certifies_nothing(step, options, reason)
     assert reason in str(decision) and cluster.asked[-1] == step, decision
 
 
+def test_a_token_fails_again_when_half_of_its_gap_is_back():
+    def gaps(*sizes):  # the engine gave every token -4
+        return trace([[-4.0] * len(sizes)], [[-4.0 + size for size in sizes]])
+
+    case, spots = gaps(1.0, -1.0, 2.0, -3.0), [("0", t) for t in range(4)]
+    assert _repeated(case, case, spots) == 4
+    assert _repeated(case, gaps(0.5, -0.5, 1.0, -1.5), spots) == 0
+    assert _repeated(case, gaps(0.51, -0.51, 1.01, -1.51), spots) == 4
+    assert _repeated(case, gaps(-1.0, 1.0, 2.0, -3.0), spots) == 2  # the other way
+    assert _repeated(case, gaps(1.0, -1.0, 2.0, -3.0), spots[:1]) == 1
+
+
+@pytest.mark.parametrize(("back", "goes_on"), [(4, False), (5, True)])
+def test_more_than_half_of_the_failing_tokens_have_to_fail_again(back, goes_on):
+    case = moe()
+    beyond = parity.check(case, gate=GATE).beyond
+    beyond = beyond[: len(beyond) // 8 * 8]
+    healthy = {row.key: row.actor for row in run("r9", "record").rows}
+    kept = set(beyond[: len(beyond) * back // 8])
+
+    def half(name, recipe):
+        """A run in which only some of the failing tokens fail."""
+        full = run(name, recipe, 1.0)
+        rows = [
+            replace(row, actor=tuple(
+                c if (row.key, t) in kept else healthy[row.key][t] for t, c in enumerate(row.actor)
+            ))
+            for row in full.rows
+        ]  # fmt: skip
+        return {"trace": replace(full, rows=tuple(rows))}
+
+    todo = make(case)
+    todo = replace(todo, result=replace(todo.result, beyond=tuple(beyond)))
+    cluster = Cluster(r3_control=half("r1", "record"), r3_rollback=half("r3", "record"))
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert ("r3_replay" in cluster.asked) == goes_on, decision
+    said = f"{len(beyond) // 2} of the {len(beyond)} failing tokens of the case fail again"
+    assert (said in str(decision)) != goes_on, decision
+
+
+def test_the_control_has_to_fail_where_the_case_did():
+    """The case failed on every third token. Recorded again, the job fails, but elsewhere."""
+    noisy = {
+        "r3_control": {"trace": run("r1", "record", 1.0, phase=1)},
+        "r3_replay": {"trace": run("r2", "r3")},
+        "r3_rollback": {"trace": run("r3", "record", 1.0, phase=1)},
+    }
+    parts = [answer["trace"] for answer in noisy.values()]
+    assert parity.evaluate_r3(*parts, gate=GATE).ok  # taken by themselves the three convince
+    cluster = Cluster(**noisy)
+    decision = parity.verify(make(moe()), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, cluster.asked[-1]) == ("UNKNOWN", "r3_control"), decision
+    assert "failing tokens of the case fail again" in str(decision) and not decision.candidate
+    # The sign counts as well: off by as much on the other side is another failure.
+    case, control = moe(), Cluster().answers["r3_control"]["trace"]
+    rows = [
+        replace(row, actor=tuple(
+            min(0.0, a - (c - a) * (abs(c - a) > 0.5) + (c - a) * (abs(c - a) <= 0.5))
+            for a, c in zip(row.rollout, row.actor, strict=True)
+        ))
+        for row in control.rows
+    ]  # fmt: skip
+    cluster = Cluster(r3_control={"trace": replace(control, rows=tuple(rows))})
+    assert not parity.verify(make(case), runner=cluster, budget_gpu_minutes=60).candidate
+    assert cluster.asked[-1] == "r3_control"
+
+
+@pytest.mark.parametrize(
+    ("step", "change", "stops", "reason"),
+    [
+        ("r3_control", {"run_id": "r0"}, "r3_control", "carries the run_id of the case"),
+        ("holdout_short_original", {"run_id": "r0"}, "holdout_short_original", "of the case"),
+        ("r3_replay", {"fixed_case": "step18"}, "r3_replay", "fixed_case is not the same"),
+        # What a capture recorded about its own configuration is kept and compared.
+        ("r3_replay", {"recipe_id": "base+record"}, "r3_rollback", "the one configuration"),
+        ("after_update", {"recipe_id": "base"}, "performance", "not the one to test"),
+    ],
+)
+def test_what_a_trial_recorded_about_itself_is_not_overwritten(step, change, stops, reason):
+    cluster = Cluster()
+    ours = cluster.answers[step]["trace"]
+    ours = replace(ours, evidence=replace(ours.evidence, **change))
+    cluster.answers[step] = {**cluster.answers[step], "trace": ours}
+    todo = make(moe(), max_peak_gib=75)
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+    assert cluster.asked[-1] == stops and reason in str(decision), decision
+
+
+def test_names_nobody_recorded_are_filled_in():
+    """The options and the responses were compared, so neither name has to be given by hand."""
+    cluster = Cluster()
+    for answer in cluster.answers.values():
+        if "trace" in answer:
+            unnamed = replace(answer["trace"].evidence, recipe_id=None, fixed_case=None)
+            answer["trace"] = replace(answer["trace"], evidence=unnamed)
+    todo = make(moe(fixed_case=None), max_peak_gib=75)
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert decision.label == "COMPATIBLE_ON_PROBES", decision
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"options": None}, "the receipt does not list the options it ran with"),
+        ({"options": [*VERL]}, "the receipt ran with other options, see actor_rollout_ref"),
+        ({"environment": None}, "timed in another environment than the case: None"),
+        ({"environment": "16xH200"}, "timed in another environment than the case: 16xH200"),
+        ({"equal_work": None}, "not shown: both were timed at equal work"),
+    ],
+)
+def test_a_receipt_for_the_cost_names_what_was_timed(change, reason):
+    cluster = Cluster(performance={**COST, **change})
+    todo = make(moe(), max_peak_gib=75)
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+    assert reason in str(decision) and decision.candidate == tuple(ON)
+
+
+def test_what_removed_the_failure_is_kept_when_the_rest_is_missing(tmp_path):
+    todo = make(moe(), max_peak_gib=75)
+    for budget, change in ((10, {}), (60, {"after_update": RuntimeError("no room")})):
+        decision = parity.verify(todo, runner=Cluster(**change), budget_gpu_minutes=budget)
+        assert decision.label == "KEEP_ORIGINAL" and not decision.recipe, decision
+        assert decision.candidate == tuple(ON) and f"candidate: {ON[1]}" in str(decision)
+        report = json.loads((decision.export(tmp_path) / "report.json").read_text())
+        assert report["candidate"] == ON and report["recipe"] == []
+        assert report["findings"][0]["check"] == "r3_effect"
+        assert not (tmp_path / "recipe.patch").exists()
+    worse = {**COST, "tokens_per_s": {"original": 100, "recipe": 80}}
+    decision = parity.verify(todo, runner=Cluster(performance=worse), budget_gpu_minutes=60)
+    assert decision.status == "FAIL" and decision.candidate == tuple(ON)
+    assert not parity.verify(todo, runner=Cluster(), budget_gpu_minutes=8).candidate
+
+
+def test_a_certificate_is_asked_for_again_with_its_own_limits(tmp_path):
+    todo = make(moe(), max_peak_gib=75)
+    out = parity.verify(todo, runner=Cluster(), budget_gpu_minutes=60).export(tmp_path)
+    replay = json.loads((out / "replay.json").read_text())
+    assert replay["again"] == f"rewardcheck parity check NEW_RUN --baseline {out / 'replay.json'}"
+    assert parity.Gate.load(out / "replay.json") == todo.gate
+    away = parity.verify(todo, runner=Cluster(), budget_gpu_minutes=60).export(tmp_path / "a b")
+    argv = shlex.split(json.loads((away / "replay.json").read_text())["again"])
+    assert argv[-1] == str(away / "replay.json")
+
+
+def test_what_cannot_be_certified_is_said_before_anything_is_paid_for():
+    assert "without one nothing can be certified" in " ".join(make(moe()).notes)
+    # Layers without experts are only complete if the model has none there.
+    case = moe(routes="sha256:ab layers=46/48")
+    todo = make(case, max_peak_gib=75)
+    (note,) = todo.notes
+    assert "r3 left out: the record holds experts in 46 of 48 layers" in note and not todo.recipe
+    for dense, notes in ((2, 0), (1, 1), (3, 1)):
+        known = replace(case, context={**case.context, "dense_layers": dense})
+        assert len(make(known, max_peak_gib=75).notes) == notes, dense
+    # An engine may leave such layers out of its record, and with one expert each none looks empty.
+    for routes in ("sha256:ab layers=48/48", "sha256:ab"):
+        for dense in ({}, {"dense_layers": 3}):
+            case = moe(routes=routes)
+            case = replace(case, context=case.context | dense)
+            assert not make(case, max_peak_gib=75).notes, (routes, dense)
+
+
+def test_a_case_that_can_never_be_certified_is_not_put_to_trial():
+    def why(case, **limits):
+        gate = replace(GATE, **limits)
+        todo = parity.plan(case, parity.check(case, gate=gate), max_peak_gib=75)
+        assert [step.name for step in todo.steps] == ["prefill", "layer_diff"] and not todo.recipe
+        return todo.notes
+
+    # Eight prompts are enough for eight, and one more for none.
+    assert make(moe(), max_peak_gib=75).recipe and not make(moe(), max_peak_gib=75).notes
+    (note,) = why(moe(), min_prompts=9)
+    assert note == "r3 left out: 8 independent prompts, a pass needs at least 9"
+    (note,) = why(moe(environment=None))
+    assert "does not say in which environment it ran" in note
+    (note,) = why(without_prompts(moe()))
+    assert "does not hold its prompts" in note
+
+
+def test_new_prompts_may_need_other_data():
+    """A run reads its prompts from the files it was given, so a new test names other ones."""
+    data = "data.train_files=/a.parquet"
+    todo = make(moe([*VERL, data, "trainer.total_training_steps=100"]), max_peak_gib=75)
+    own = (
+        "data.train_files=/b.parquet", "data.seed=7", "trainer.save_freq=-1",
+        "trainer.total_training_steps=18", "trainer.val_before_train=False",
+        # verl copies these two from the name of the run and from its length.
+        "actor_rollout_ref.rollout.trace.experiment_name=probe",
+        "actor_rollout_ref.actor.optim.total_training_steps=18",
+    )  # fmt: skip
+
+    class Other(Cluster):
+        extra = ()
+
+        def run(self, step):
+            answer = dict(super().run(step))
+            kept = [o for o in step.options if not o.startswith(("data.", "trainer."))]
+            options = [*own, *kept, *self.extra]
+            if "trace" in answer:
+                answer["trace"] = replace(answer["trace"], context={"options": options})
+            elif step.name == "performance":
+                answer["options"] = options
+            return answer
+
+    cluster = Other()
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert decision.label == "COMPATIBLE_ON_PROBES", decision
+    ran = {trial["step"]: trial for trial in decision.trials}
+    assert ran["holdout_short_recipe"]["options_after"][:2] == own[:2]
+    for cluster.extra in (("data.max_prompt_length=4",), ("trainer.balance_batch=False",)):
+        decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+        assert f"r3_control the capture ran with other options, see {cluster.extra[0]}" in str(
+            decision
+        )
+
+
+def test_flags_that_only_evaluate_or_record_are_told_from_those_that_score():
+    kept = ["--log-probs-chunk-size", "1024", "--load-debug-rollout-data-subsample", "0.5"]
+    free = [
+        "--eval-interval", "5", "--skip-eval-before-train", "--eval-prompt-data", "a", "/a.jsonl",
+        "--save-hf", "/x", "--save", "/y", "--wandb-group", "g",
+    ]  # fmt: skip
+    assert effective([*free, *kept]) == tuple(kept)
+
+
+@pytest.mark.parametrize(
+    "seed, start",
+    [
+        ("actor_rollout_ref.rollout.seed=43", "trainer.resume_from_path=/run/global_step_17"),
+        ("--rollout-seed=43", "--load=/run"),
+    ],
+)
+def test_the_trials_may_load_the_weights_the_job_had_by_then(seed, start):
+    """The case comes from step 17 of a job, so its trials cannot start where the job did."""
+    todo = make(moe(), max_peak_gib=75)
+
+    class Later(Cluster):
+        astray = ""
+
+        def run(self, step):
+            answer = dict(super().run(step))
+            begun = f"{start}/other" if step.name == self.astray else start
+            extra = [begun] if step.name.startswith("r3_") else [begun, seed]
+            if "trace" in answer:
+                context = {"options": [*step.options, *extra]}
+                answer["trace"] = replace(answer["trace"], context=context)
+            elif step.name == "performance":
+                answer["options"] = [*step.options, *extra]
+            return answer
+
+    cluster = Later()
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert decision.label == "COMPATIBLE_ON_PROBES", decision
+    # All of them have to start from the same one.
+    for cluster.astray in ("r3_replay", "holdout_long_recipe", "performance"):
+        decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+        assert decision.label == "KEEP_ORIGINAL" and not decision.recipe
+        assert f"{cluster.astray} started from another checkpoint" in str(decision), decision
+
+
+def test_steps_that_measured_too_little_are_named(tmp_path):
+    todo = make(moe(), max_peak_gib=75)
+    near_a = Cluster().answers["prefill"]["prefill"]
+    layers = [record("attn", 0, True), record("router_logits", 0, True), record("mlp", 1, False)]
+    asked = {"names": ["attn"], "layers": [0]}
+    for change, said, silent in (
+        ({"prefill": {"prefill": near_a}}, "prefill: noise was not measured, prefill_again", ""),
+        ({"layer_diff": {}}, "layer_diff: no layers were compared", ""),
+        ({"layer_diff": {"layers": layers}}, "expected is not recorded", ""),
+        ({"layer_diff": {"layers": layers, "expected": asked}}, "", "expected is not recorded"),
+    ):
+        decision = parity.verify(todo, runner=Cluster(**change), budget_gpu_minutes=60)
+        assert decision.label == "COMPATIBLE_ON_PROBES", decision
+        assert said in decision.note and (not silent or silent not in decision.note)
+    late = [*layers, record("router_logits", 2, False)]
+    cluster = Cluster(layer_diff={"layers": late, "expected": {"names": "attn"}})
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert "layer_diff: " in decision.note and "amplify" in decision.note, decision.note
+    missed = {"layers": layers, "expected": {"names": ["attn"], "layers": [0, 1]}}
+    decision = parity.verify(todo, runner=Cluster(layer_diff=missed), budget_gpu_minutes=60)
+    assert "layer=1 attn" in decision.trials[1]["layers"]
+
+
 def test_scores_measured_for_a_trial_have_to_agree_with_it():
     cluster = Cluster()
     case = cluster.answers["after_update"]["trace"]
@@ -566,7 +1098,13 @@ def test_scores_measured_for_a_trial_have_to_agree_with_it():
     }
     cluster.answers["after_update"]["prefill"] = wrong
     decision = parity.verify(make(moe()), runner=cluster, budget_gpu_minutes=60)
-    assert "measured later contradict this capture" in str(decision)
+    assert "measured later ask for fix_prefill_scoring first" in str(decision)
+    # One number for every token is no score.
+    cluster.answers["after_update"]["prefill"] = {
+        key: [(-1.0, t) for _, t in own] for key, own in wrong.items()
+    }
+    decision = parity.verify(make(moe()), runner=cluster, budget_gpu_minutes=60)
+    assert "measured later ask for fix_prefill_scoring first" in str(decision)
     # A second pass that lands elsewhere says the control fails by noise, not by its experts.
     for move, asked in ((1.5, "r3_control"), (0.0, "performance")):
         cluster = Cluster()
@@ -618,8 +1156,70 @@ def test_values_a_receipt_cannot_mean_are_not_measured():
             certify(limits={"buckets": buckets})
 
 
+def test_any_receipt_can_be_written_down(tmp_path):
+    odd = {**COST, "tokens_per_s": {"original": math.nan}, "job": Path("a"), "n": (1, 2)}
+    todo = make(moe(), max_peak_gib=75)
+    decision = parity.verify(todo, runner=Cluster(performance=odd), budget_gpu_minutes=60)
+    assert decision.status == "UNKNOWN" and "original and recipe not measured" in str(decision)
+    lines = (decision.export(tmp_path) / "trials.jsonl").read_text().splitlines()
+    receipt = json.loads(lines[-1])["receipt"]
+    assert receipt == {
+        **COST, "tokens_per_s": "{'original': nan}", "job": "a", "n": [1, 2], "gpu_minutes": 2,
+    }  # fmt: skip
+
+
+def test_a_recipe_tried_on_other_options_does_not_speak_for_the_job(tmp_path):
+    case = moe()
+    case = replace(case, context={**case.context, "job_options": [*VERL, "rollout.top_p=0.95"]})
+    decision = parity.verify(make(case, max_peak_gib=75), runner=Cluster(), budget_gpu_minutes=60)
+    assert decision.label == "COMPATIBLE_ON_PROBES", decision
+    text = "options of the job: this run had rollout.top_p=unset instead of 0.95"
+    assert decision.note.startswith("holds for these versions") and decision.note.endswith(text)
+    out = decision.export(tmp_path)
+    report = json.loads((out / "report.json").read_text())
+    assert report["case"]["job_differs"] == ["rollout.top_p=unset instead of 0.95"]
+    locked = json.loads((out / "replay.json").read_text())["locked"]
+    assert locked["job_options"][-1] == "rollout.top_p=0.95"
+
+
+def test_where_a_run_keeps_its_records_is_no_part_of_its_recipe(tmp_path):
+    argv = ["--tp", "2", "--dump-details", "/old", "--use-wandb", "--wandb-key=x", "--pp", "4"]
+    todo = make(moe(argv, "slime"), max_peak_gib=75)
+    assert todo.options == ("--tp", "2", "--pp", "4"), todo.options
+    assert todo.recipe == ("--use-rollout-routing-replay",)
+
+    class Slime(Cluster):  # every run writes elsewhere, the fixed case is read from the first
+        fresh = ("--dump-details", "/new")
+
+        def run(self, step):
+            answer = dict(super().run(step))
+            if "trace" in answer:
+                stored = ("--load-debug-rollout-data=/old/{rollout_id}.pt", "--debug-train-only")
+                extra = stored if step.name.startswith("r3_") else self.fresh
+                context = {"options": [*extra, *step.options, "--save-debug-train-data", "/t"]}
+                answer["trace"] = replace(answer["trace"], context=context)
+            return answer
+
+    decision = parity.verify(todo, runner=Slime(), budget_gpu_minutes=60)
+    assert decision.label == "COMPATIBLE_ON_PROBES", decision
+    out = decision.export(tmp_path)
+    # The patch fits the whole list the run was started with, the replay names what counts.
+    patch = (out / "recipe.patch").read_text().splitlines()[2:]
+    lines = [" --wandb-key=x", " --pp", " 4", "+--use-rollout-routing-replay"]
+    assert patch == ["@@ -6,3 +6,4 @@", *lines]
+    assert json.loads((out / "replay.json").read_text())["options"] == [*todo.options, *todo.recipe]
+
+    # New prompts and a real update need an engine that answers.
+    for stored in (("--load-debug-rollout-data", "/old"), ("--debug-train-only",)):
+        cluster = Slime()
+        cluster.fresh = stored
+        decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+        assert decision.status == "UNKNOWN" and cluster.asked[-1] == "holdout_short_original"
+        assert "replays stored responses, here the engine has to answer" in str(decision)
+
+
 def test_an_option_cannot_write_a_patch_of_another_file(tmp_path):
-    hostile = "a=1\n--- a/train.sh\n+++ b/train.sh\n@@ -1 +1,2 @@\n #!/bin/sh\n+echo hello"
+    hostile = "x.a=1\n--- a/train.sh\n+++ b/train.sh\n@@ -1 +1,2 @@\n #!/bin/sh\n+echo hello"
     todo = make(moe([*VERL, hostile]), max_peak_gib=75)
     out = parity.verify(todo, runner=Cluster(), budget_gpu_minutes=60).export(tmp_path)
     patch = (out / "recipe.patch").read_text().splitlines()
@@ -643,7 +1243,7 @@ def test_nothing_is_submitted_without_a_budget():
 
 @pytest.mark.parametrize(
     ("minutes", "budget", "done"),
-    [(2, 22, 11), (2, 21.9, 10), (0, 0, 11), (0.1, 1.1, 11), (math.inf, math.inf, 0)],
+    [(2, 22, 11), (2, 21.9, 10), (0, 1, 11), (0, 0, 0), (0.1, 1.1, 11), (math.inf, math.inf, 0)],
 )
 def test_a_plan_may_use_its_whole_budget(minutes, budget, done):
     cluster = Cluster(minutes)
@@ -707,6 +1307,8 @@ def test_the_local_runner_reads_recorded_runs(tmp_path):
                 (home / f"{name}.json").write_text(json.dumps(named))
         if "loss_inputs" in answer:
             answer["loss_inputs"] = {"findings": [{"status": "PASS", "check": "advantage"}]}
+        if step.name == "performance":
+            answer["options"] = step.options
         if step.name == "layer_diff":
             report_file(home, [record("attn", 0, True), record("mlp", 1, False)])
         (home / "receipt.json").write_text(json.dumps({"gpu_minutes": 3, **answer}))
@@ -740,11 +1342,17 @@ def test_a_plan_is_bound_to_its_case(tmp_path):
         {"buckets": ["short"]},
         {"recipe": [*good["recipe"], "actor_rollout_ref.rollout.temperature=0.7"]},
         {"steps": good["steps"][:-1]},
+        {"gate": good["gate"] | {"max_p99": 9.0}},  # wider limits, now that the scores are known
+        {"min_throughput": 0.5},
+        {"max_peak_gib": 500},
+        {"seal": None},
     ):
         (tmp_path / "plan.json").write_text(json.dumps(good | edit))
-        with pytest.raises(ValueError, match="plan again|at least one bucket"):
+        with pytest.raises(ValueError, match="was edited, limits are fixed before the trials"):
             parity.Plan.load(tmp_path / "plan.json")
-    (tmp_path / "plan.json").write_text(json.dumps(good))
+    # The case may move to another directory with its plan.
+    (tmp_path / "case").rename(tmp_path / "moved")
+    (tmp_path / "plan.json").write_text(json.dumps(good | {"case": str(tmp_path / "moved")}))
     assert parity.Plan.load(tmp_path / "plan.json").recipe == todo.recipe
     (tmp_path / "plan.json").write_text("{}")
     with pytest.raises(ValueError, match="is not a"):
@@ -928,16 +1536,37 @@ def test_the_count_of_a_correction_leaves_out_what_was_masked_before():
     after = [[1, 1], [0, 0], [0, 0], [0, 0]]
     report = parity.check_correction(case, mask=after, keep=(0.5, 2))
     assert report.ok, report
-    assert "0 of 4 responses reweighted, 2 dropped entirely, 2 of 5 tokens reach" in str(report)
+    count = "0 of 4 responses reweighted, 2 dropped entirely (1, 3), 2 of 5 tokens reach the loss"
+    assert count in str(report)
     given = [[1, 1], [2, 2], [9, 9], [2, 9]]  # what is masked out may hold anything
     report = parity.check_correction(case, weights=given, cap=2)
-    assert report.ok and "2 of 4 responses reweighted, 0 dropped" in str(report), report
+    assert report.ok and "2 of 4 responses reweighted (1, 3), 0 dropped" in str(report), report
     leak = parity.check_correction(
         case, weights=given, cap=2, mask=[[1, 1], [1, 1], [0, 1], [1, 0]]
     )
     (finding,) = [f for f in leak.findings if f.check == "correction_mask"]
     assert finding.position == "sample=2 response_token=1"
     assert (finding.expected, finding.observed) == (0, 1)
+
+
+def test_the_first_corrected_responses_are_named():
+    keys = [f"p{i}" for i in range(8)]
+    case = trace([[-1.0]] * 8, [[-1.0], *[[0.0]] * 7], keys=keys)
+    report = parity.check_correction(case, weights=[[1], *[[2]] * 7], cap=2)
+    assert "7 of 8 responses reweighted (p1, p2, p3, p4, p5 and 2 more), 0 dropped" in str(report)
+    assert _named([*"abcde"]) == " (a, b, c, d, e)" and _named([]) == ""
+    assert _named([*"abcdef"]) == " (a, b, c, d, e and 1 more)"
+
+
+def test_weights_of_another_policy_are_explained_where_a_trainer_uses_them():
+    """slime's REINFORCE loss divides by A as well, but starts from the policy it trains."""
+    case, weights = trace([[-1.0, -2.0]], [[-1.0, -1.5]]), [[1.0, 1.0]]
+    said = "weighs with the scores of the policy it trains"
+    slime = replace(case, origin="slime")
+    assert said in str(parity.check_correction(slime, weights=weights, cap=2))
+    assert said not in str(parity.check_correction(case, weights=weights, cap=2))
+    good = [[1.0, math.exp(0.5)]]
+    assert said not in str(parity.check_correction(slime, weights=good, cap=2))
 
 
 def test_corrections_outside_the_declared_rule_are_not_judged():
@@ -955,12 +1584,25 @@ def test_corrections_outside_the_declared_rule_are_not_judged():
     assert "yet it reaches the loss" in status(mask=[[1, 1, 1, 1]])[1]
     assert "no token reaches the loss" in status(mask=[[0, 0, 0, 0]], keep=(2, 3))[1]
     assert status(weights=[[1, None, 1, 0]])[0] == "FAIL"
-    for bad in ([1, 1, 1, 0], {"0": [1, 1, 1, 0]}, [[1, 1, 1, 0]] * 2):
-        assert status(weights=bad)[0] == "UNKNOWN"
+    for bad in ([1, 1, 1, 0], {"1": ones[0]}, {"0": ones[0], "1": ones[0]}, {}, ones * 2):
+        assert status(weights=bad)[0] == "UNKNOWN", bad
     assert status(cap=[0.5, 2])[0] == "PASS"  # as a YAML file gives it
     for rule in ({"cap": "0.5_2.0"}, {"cap": (2, 0.5)}, {"keep": 2}, {"keep": (0.5, None)}):
         with pytest.raises(ValueError, match="low, high"):
             status(**rule)
+
+
+def test_what_the_loss_reads_in_another_order_is_matched_by_sample_id():
+    case = trace([[-1.0] * 2] * 3, [[-1.0, 0.0], [-1.0, -1.0], [-3.0, -1.0]], keys=["x", "y", 7])
+    weights = {7: [math.exp(-2), 1], "x": [1, 2], "y": [1, 1]}
+    mask = {"y": [1, 1], 7: [1, 1], "x": [1, 1]}
+    assert parity.check_correction(case, weights=weights, cap=2).ok
+    assert parity.check_correction(case, weights=weights, cap=2, mask=mask, keep=(0.1, 3)).ok
+    in_order = list(weights.values())
+    assert parity.check_correction(case, weights=in_order, cap=2).status == "FAIL"
+    mask["x"] = [1, 0]
+    report = parity.check_correction(case, mask=mask, keep=(0.1, 3))
+    assert [f.position for f in report.findings] == ["sample=x response_token=1"]
 
 
 def test_a_job_that_only_rejects_tokens_has_no_weights():

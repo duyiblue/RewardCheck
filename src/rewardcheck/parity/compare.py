@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from ..report import Finding, Report
-from .capture import FROZEN, Evidence, Row, Trace, place
+from .capture import FROZEN, START, Evidence, Row, Trace, alike, by_name, effective, place
 from .triage import (
     ALIGN,
     CHANCE,
     CLUSTER,
     INVALID,
+    LEVELS,
     NO_PREFILL,
     PREFILL,
     RAW,
@@ -35,6 +36,9 @@ from .triage import (
     triage,
 )
 
+PROMPTS = 8  # the tokens of one response are not independent samples
+UNSCORED = 99.0  # how far off a token counts that only the engine scored
+
 
 @dataclass(frozen=True)
 class Gate:
@@ -44,10 +48,12 @@ class Gate:
     max_tail_rate: float  # share of tokens whose probability may change by more than ratio
     ratio: float = 2.0
     min_tokens: int = 256
-    min_prompts: int = 1  # the tokens of one response are not independent samples
+    min_prompts: int = PROMPTS  # different ones a pass needs, a contradiction needs none
     max_gap: float | None = None  # no single token may differ by more
     environment: str | None = None  # the limits only speak for this environment
     source: str = "engineering limits"
+    runs: tuple[str, ...] = ()  # the healthy runs they come from, which they cannot judge
+    longest: int | None = None  # tokens of the longest prompt with its response in those runs
 
     def __post_init__(self) -> None:
         if not (0 < self.max_p99 < math.inf and 0 <= self.max_tail_rate < 1):
@@ -56,6 +62,7 @@ class Gate:
             raise ValueError("a gate needs ratio > 1, min_tokens >= 1 and min_prompts >= 1")
         if self.max_gap is not None and not self.max_gap >= self.tail:
             raise ValueError("max_gap cannot be tighter than log(ratio)")
+        object.__setattr__(self, "runs", tuple(self.runs))
 
     @property
     def tail(self) -> float:
@@ -66,7 +73,9 @@ class Gate:
 
     @classmethod
     def load(cls, path: str | Path) -> Gate:
-        return cls(**json.loads(Path(path).read_text(encoding="utf-8")))
+        """Read limits written by save, or those inside a replay.json."""
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(**data.get("gate", data))
 
 
 @dataclass(frozen=True)
@@ -96,19 +105,26 @@ class Result(Report):
     metrics: Mapping[str, Stats] = field(default_factory=dict)
     gate: Gate | None = None
     beyond: tuple[tuple[str, int], ...] = ()  # sample and token, all past the limit that broke
+    evidence: Evidence | None = None  # as the capture recorded it
+    job_differs: tuple[str, ...] = ()  # options of the job that this run did not have
+    responses: Mapping[str, Mapping[str, float | None]] = field(default_factory=dict)
 
     def as_report(self) -> Report:
         return Report(self.findings, self.boundary, self.note)
 
     def as_dict(self) -> dict[str, Any]:
+        recorded = asdict(self.evidence) if self.evidence else {}
         return {
             "status": self.status,
             "scope": self.boundary,
+            "evidence": {name: value for name, value in recorded.items() if value is not None},
+            "job_differs": self.job_differs,
             "worst": self.worst,
             "next_probe": self.next_probe,
             "note": self.note,
             "first": dict(self.first),
             "metrics": {name: asdict(stats) for name, stats in self.metrics.items()},
+            "responses": self.responses,
             "gate": None if self.gate is None else asdict(self.gate),
             "findings": [asdict(finding) for finding in self.findings],
         }
@@ -219,37 +235,100 @@ def _placeholders(columns: Mapping[str, Sequence[float]]) -> list[tuple[Finding,
     return found
 
 
-def _left_out(rows: Sequence[Row]) -> tuple[list[Finding], str]:
-    """Tokens the engine sampled that the mask leaves out: a defect at the end, else a note.
+def _left_out(rows: Sequence[Row]) -> tuple[list[Finding], str, tuple[Row, ...]]:
+    """Tokens the engine sampled that the mask leaves out: a defect at the end, else a remark.
 
-    Padding and observations hold no score or one value many times over.
+    Padding and observations hold no score or one value over and over. Rollout correction leaves
+    out what disagrees most, so the rows come back with these tokens in the comparison, far off
+    where the trainer holds no score of its own.
     """
     hidden = [
-        (i, t, x)
+        (i, t, x, row.actor[t])
         for i, row in enumerate(rows)
         for t, (x, kept) in enumerate(zip(row.rollout, row.mask, strict=True))
-        if any(row.mask) and not kept and -50 < x < 0 and x != -1
+        if not kept and -50 < x < 0 and x != -1
     ]
-    times, spots = Counter(x for *_, x in hidden), dict[int, list[int]]()
-    for i, t, x in hidden:
-        if times[x] == 1:
-            spots.setdefault(i, []).append(t)
+    times, fills = (Counter(spot[n] for spot in hidden) for n in (2, 3))
+    filler = {a for a, n in times.items() if n > 1 and 2 * n >= len(hidden)}
+    for (i, t, a, _), (*_, b, _), (j, u, c, _) in zip(hidden, hidden[1:], hidden[2:], strict=False):
+        filler |= {a} if a == b == c and (i, t + 2) == (j, u) else set()
+    spots: dict[int, dict[int, float]] = {}
+    for i, t, a, c in hidden:
+        if a not in filler:
+            real = is_score(c) and (abs(c - a) < 0.01 or (c != 0 and fills[c] == 1))
+            spots.setdefault(i, {})[t] = c if real else a - UNSCORED
     if not spots:
-        return [], ""
-    ends = {i: max(t for t, kept in enumerate(rows[i].mask) if kept) + 1 for i in spots}
-    if all(own == [ends[i]] for i, own in spots.items()):
-        reason = "the engine sampled one more token than the mask keeps, so the model is never "
-        reason += "trained to end here"
+        return [], "", ()
+    status, ends = _untrained_ends(rows, spots)
+    if status:
+        reason = "the engine sampled one more token than the mask keeps, "
+        reason += {
+            "FAIL": "so the model is never trained to end here",
+            "UNKNOWN": "and the trainer holds no score of it",
+        }[status]
         return [
-            Finding("FAIL", "parity_mask", place(rows[i].key, t), 1, 0, reason)
-            for i, t in ends.items()
-        ], ""
-    i, own = next(iter(spots.items()))
-    note = (
-        f"the mask leaves out {sum(map(len, spots.values()))} tokens the engine scored, the first "
-    )
-    note += f"at {place(rows[i].key, own[0])}, and they were not compared. If rollout correction "
-    return [], note + "already ran, pass the mask from before it"
+            Finding(status, "parity_mask", place(rows[i].key, t), 1, 0, reason) for i, t in ends
+        ], "", ()  # fmt: skip
+    i, first = next((i, min(own)) for i, own in spots.items())
+    note = f"the mask leaves out {sum(map(len, spots.values()))} tokens the engine scored, the "
+    note += f"first at {place(rows[i].key, first)}"
+    whole = list(rows)
+    for i, own in spots.items():
+        mask = tuple(kept or t in own for t, kept in enumerate(rows[i].mask))
+        actor = tuple(own.get(t, c) for t, c in enumerate(rows[i].actor))
+        whole[i] = replace(rows[i], mask=mask, actor=actor, processed=None)
+    return [], note, tuple(whole)
+
+
+def _untrained_ends(
+    rows: Sequence[Row], spots: Mapping[int, Mapping[int, float]]
+) -> tuple[str, list[Spot]]:
+    """The tokens left out, if the mask stops one short of the end wherever it leaves any out.
+
+    A rule that rejects tokens can hit an end by accident, but not every time, and never where
+    both sides agree. Responses it removed as a whole say nothing.
+    """
+    whole = {
+        i: [kept or t in spots.get(i, ()) for t, kept in enumerate(row.mask)]
+        for i, row in enumerate(rows)
+        if any(row.mask)
+    }
+    ends = {
+        (i, t)
+        for i, own in whole.items()
+        for t, sampled in enumerate(own)
+        if sampled and not any(own[t + 1 : t + 2])
+    }
+    out = [(i, t) for i in spots if i in whole for t in spots[i]]
+    if not out or not all((i, t) in ends and t and rows[i].mask[t - 1] for i, t in out):
+        return "", []
+    gaps = [abs(spots[i][t] - rows[i].rollout[t]) for i, t in out]
+    odds = chance(len(out), len(out), len(ends) / sum(map(sum, whole.values())))
+    if odds < CHANCE or max(gaps) < LEVELS[0]:
+        return "FAIL", out
+    return ("UNKNOWN", out) if max(gaps) > UNSCORED - 1 else ("", [])
+
+
+def _drawn(rows: Sequence[Row]) -> list[Finding]:
+    """Whether the tokens were drawn with the odds A records, where the engine reports both.
+
+    The two come from one forward pass, so there is no noise to allow for.
+    """
+    odd = [
+        (row.key, t, a, x)
+        for row in rows
+        for t, (a, x, kept) in enumerate(
+            zip(row.rollout, row.processed or (), row.mask, strict=False)
+        )
+        if kept and is_score(a) and not abs(x - a) <= 0.005 * max(1, -a)
+    ]
+    if not odd:
+        return []
+    key, t, a, x = odd[0]
+    reason = f"first of {len(odd)} tokens drawn with other odds than the engine recorded, so a "
+    reason += "temperature, a filter or a penalty acted on them"
+    drawn = x if math.isfinite(x) else None
+    return [Finding("FAIL", "parity_sampling", place(key, t), a, drawn, reason)]
 
 
 def _shortfall(
@@ -264,18 +343,27 @@ def _shortfall(
     if gate.environment is not None and gate.environment != here:
         reason = f"the limits come from {gate.environment!r}, this case from {here!r}"
         found.append((reason, "calibrate_on_healthy_runs"))
+    if trace.evidence.run_id in gate.runs:
+        reason = "the limits were taken from this very run"
+        found.append((reason, "calibrate_on_healthy_runs"))
     if tokens < gate.min_tokens:
         reason = f"{tokens} tokens, the limits need at least {gate.min_tokens}"
         found.append((reason, "collect_more_responses"))
     elif small := [name for name, size in buckets.items() if size < gate.min_tokens]:
         reason = f"bucket {small[0]} has {buckets[small[0]]} tokens, the limits need at least "
         found.append((f"{reason}{gate.min_tokens}", "collect_more_responses"))
-    prompts = {row.prefix for row in trace.rows if any(row.mask)}
-    if gate.min_prompts > 1 and ("" in prompts or len(prompts) < gate.min_prompts):
-        count = "an unrecorded number of" if "" in prompts else len(prompts)
-        reason = f"{count} independent prompts, the limits need at least {gate.min_prompts}"
-        found.append((reason, "collect_more_responses"))
     return [(Finding("UNKNOWN", "parity_gate", reason=reason), probe) for reason, probe in found]
+
+
+def too_few(rows: Sequence[Row], gate: Gate) -> str:
+    """Why a pass would rest on too few prompts. To show a contradiction one is enough."""
+    named = {row.prefix for row in rows if any(row.mask)}
+    count = len(named - {""})
+    if gate.min_prompts == 1 or count >= gate.min_prompts:
+        return ""
+    text = f"{count} independent prompt{'s' * (count != 1)}"
+    text += " on record" if "" in named else ""
+    return f"{text}, a pass needs at least {gate.min_prompts}"
 
 
 class _Verdict(NamedTuple):
@@ -403,13 +491,14 @@ def _second_opinion(
             continue
         for i, row in enumerate(trace.rows):
             at = [(i, t) for t in range(len(row.mask))]
-            ours, theirs = (tuple(side.get(spot, 0.0) for spot in at) for side in (x, y))
             mask = tuple(spot in x and spot in y for spot in at)
+            scored = list(zip(at, mask, strict=True))
+            ours, theirs = (tuple(z[s] if own else 0.0 for s, own in scored) for z in (x, y))
             bucket = row.bucket if any(mask) else ""  # later scores may leave samples out
             rows.append(replace(row, rollout=ours, actor=theirs, mask=mask, bucket=bucket))
         # A few later scores cannot fail a run, but they can keep it from passing.
         face = gate and replace(gate, min_tokens=1, min_prompts=1)
-        result = check(replace(trace, rows=tuple(rows), evidence=evidence), gate=face)
+        result = _compare(replace(trace, rows=tuple(rows), evidence=evidence), face)
         if result.status != "FAIL":
             continue
         whole = result.metrics["all tokens"]
@@ -426,6 +515,31 @@ def _second_opinion(
     return found
 
 
+def job_differs(trace: Trace) -> tuple[str, ...]:
+    """The options this run had where the job it stands for has others, the job's own first."""
+    if isinstance(count := trace.context.get("job_differs"), int) and count > 0:
+        return (f"{count} other option{'s' * (count > 1)}, which this shared copy does not name",)
+    own, job = (
+        by_name(effective(effective(trace.context.get(name)), START))
+        for name in ("options", "job_options")
+    )
+    names = sorted(own | job, key=lambda name: (name not in job, name not in own, name))
+    return tuple(
+        f"{name}={own.get(name, 'unset') or 'set'} instead of {job.get(name, 'unset') or 'set'}"
+        for name in names
+        if job and not alike(own.get(name), job.get(name))
+    )
+
+
+def untested(differs: Sequence[str]) -> str:
+    """What a run with other options than the job cannot speak for."""
+    if not differs:
+        return ""
+    more = f" and {len(differs) - 3} more" if len(differs) > 3 else ""
+    text = "nothing here speaks for the options of the job: this run had "
+    return f"{text}{'; '.join(differs[:3])}{more}"
+
+
 def check(
     trace: Trace,
     *,
@@ -440,8 +554,58 @@ def check(
     prefill is B, one (score, token ID) pair per response token. It says which side moved, and it
     has to agree as well where the two sides do. prefill_again is a second prefill and actor_again
     a second frozen pass of the trainer, one score per token. All three may leave samples out.
-    before is the same job captured before its first update.
+    before is the same job captured before its first update. A run without top-p says nothing
+    about a job with it, so options are compared with job_options where the context holds both.
     """
+    # That run may well be one of those the limits come from.
+    earlier = None if before is None else _compare(before, gate and replace(gate, runs=()))
+    result = _compare(trace, gate, prefill, prefill_again, actor_again, earlier)
+    differs, metrics = job_differs(trace), dict(result.metrics)
+    if earlier and metrics and earlier.metrics:
+        metrics["before the update"] = earlier.metrics["all tokens"]
+    return replace(
+        result, note=_joined(result.note, _longer(trace, gate), untested(differs)),
+        metrics=metrics, evidence=trace.evidence, job_differs=differs,
+        responses=_responses(trace, gate) if metrics else {},
+    )  # fmt: skip
+
+
+def _joined(*remarks: str) -> str:
+    return "; ".join(filter(None, remarks))
+
+
+def _longer(trace: Trace, gate: Gate | None) -> str:
+    """Rounding can grow with the prefix, so limits speak for the lengths they were taken at."""
+    if gate is None or gate.longest is None or trace.longest <= 2 * gate.longest:
+        return ""
+    reason = f"the limits come from up to {gate.longest} tokens in a row, the longest here has "
+    return f"{reason}{trace.longest}"
+
+
+def _responses(trace: Trace, gate: Gate | None) -> dict[str, dict[str, float | None]]:
+    """For every response the first token beyond the ratio and where its largest gap is."""
+    found, tail = {}, math.log(2) if gate is None else gate.tail
+    for row in trace.rows:
+        gaps = {
+            t: c - a
+            for t, (a, c, kept) in enumerate(zip(row.rollout, row.actor, row.mask, strict=True))
+            if kept and is_score(a) and is_score(c)
+        }
+        if gaps:
+            top = max(gaps, key=lambda t: abs(gaps[t]))
+            first = next((t for t, gap in gaps.items() if abs(gap) > tail), None)
+            found[row.key] = {"first_beyond": first, "largest_at": top, "largest": gaps[top]}
+    return found
+
+
+def _compare(
+    trace: Trace,
+    gate: Gate | None,
+    prefill: Mapping[str, Any] | None = None,
+    prefill_again: Mapping[str, Any] | None = None,
+    actor_again: Mapping[str, Any] | None = None,
+    earlier: Result | None = None,
+) -> Result:
     rows, findings = trace.rows, list(trace.problems)
     scope = f"{trace.origin}, A engine vs C trainer, responses={len(rows)}"
     split = next((f for f in findings if f.status == "FAIL"), None)
@@ -468,9 +632,11 @@ def check(
             findings.append(impossible(row.key, side, values))
     probes[:0] = [INVALID] if early else []
     doubts = _doubts(trace.evidence)
-    cut, aside = _left_out(rows)
-    findings += cut
+    cut, hidden, whole_rows = _left_out(rows)
+    aside = f"{hidden}, and they were not compared" if hidden else ""
+    findings += cut + (odd := _drawn(rows))
     probes += ["fix_response_mask"] if cut else []
+    probes += [RAW] if odd else []
     if not spots:
         reason = "no response token is left to compare"
         doubts.append((Finding("UNKNOWN", "parity", reason=reason), "collect_more_responses"))
@@ -485,8 +651,8 @@ def check(
     whole = metrics["all tokens"]
     top = max(range(len(gaps)), key=lambda n: abs(gaps[n]))
     worst = place(rows[spots[top][0]].key, spots[top][1])
-    hidden = sum(not any(row.mask) for row in rows)
-    scope += f" ({hidden} fully masked)" if hidden else ""
+    masked = sum(not any(row.mask) for row in rows)
+    scope += f" ({masked} fully masked)" if masked else ""
     scope += f", tokens={whole.tokens}, weights={trace.evidence.rollout_revision or 'unrecorded'}"
     scope += f", both after {trace.evidence.transform}" if trace.evidence.transform else ""
     measured = f"p99 {whole.p99:.3g}, {whole.tail_rate:.2%} of tokens beyond x{math.exp(tail):g}"
@@ -503,9 +669,9 @@ def check(
     doubts += blank
     findings += [finding for finding, _ in doubts]
     probes += [probe for _, probe in doubts]
-    raw = not trace.evidence.transform
-    if prefill and not raw:
-        aside = "B was not compared, engines score a prompt without the sampling transform"
+    raw, unread = not trace.evidence.transform, ""
+    if (prefill or prefill_again) and not raw:
+        unread = "B was not compared, engines score a prompt without the sampling transform"
     later = (prefill, prefill_again) if raw else (None, None)
     pairs, unusable = again(trace, spots, *later, actor_again)
     findings += [finding for finding, _ in unusable]
@@ -523,7 +689,7 @@ def check(
         if astray:
             findings.append(wrong)
             probes.insert(0, ALIGN)
-        note = "; ".join(filter(None, (f"measured but not judged: {measured}", aside)))
+        note = _joined(f"measured but not judged: {measured}", unread, aside)
         return Result(tuple(findings), scope, note, worst, probes[0], early, metrics, gate)
     scope += f", limits p99 {gate.max_p99:g} and {gate.max_tail_rate:.2%} beyond x{gate.ratio:g}"
     scope += f" ({gate.source})"
@@ -537,22 +703,30 @@ def check(
     # Too small to break a limit, too regular to be noise.
     if not verdict.findings and (astray or reason):
         findings += [wrong] if astray else []
-        probe = (*probes, ALIGN if astray else cause)[0]
-        return Result(tuple(findings), scope, aside, worst, probe, early, metrics, gate)
+        probe, note = (*probes, ALIGN if astray else cause)[0], _joined(unread, aside)
+        return Result(tuple(findings), scope, note, worst, probe, early, metrics, gate)
     if not verdict.findings:
         loss = rounded(rows, spots)
-        if not trace.evidence.bitwise and (doubt := copied(rows)):
-            findings.append(Finding("UNKNOWN", "parity_evidence", reason=doubt))
-            probes.append("collect_frozen_recompute")
-        else:
+        lacking = [("parity_gate", too_few(rows, gate), "collect_more_responses")]
+        if hidden and _compare(replace(trace, rows=whole_rows), gate).ok:
+            aside = f"{hidden}, and the verdict holds with them"
+        elif hidden:
+            reason = f"{hidden}. With them this case does not pass. If rollout correction already "
+            reason += "ran, pass the mask from before it"
+            lacking.append(("parity_mask", reason, "complete_the_capture"))
+        if not trace.evidence.bitwise:
+            lacking.append(("parity_evidence", copied(rows), "collect_frozen_recompute"))
+        doubted = [(name, reason, probe) for name, reason, probe in lacking if reason]
+        findings += [Finding("UNKNOWN", name, reason=reason) for name, reason, _ in doubted]
+        probes += [probe for *_, probe in doubted]
+        if not doubted:
             findings.append(Finding("PASS", "parity", reason=measured))
         third = _second_opinion(trace, pairs, gate)
         findings += [finding for finding, _ in third]
         third += unusable
         probes[0:0] = [probe for finding, probe in third if finding.status == "FAIL"]
         probes += [probe for _, probe in third]
-        note = "; ".join(filter(None, (loss, aside)))
-        probe = (*probes, "")[0]
+        probe, note = (*probes, "")[0], _joined(loss, unread, aside)
         return Result(tuple(findings), scope, note, worst, probe, early, metrics, gate)
     hits, limit = verdict.hits, verdict.limit
     wide, level = hits, limit
@@ -574,11 +748,11 @@ def check(
     if shaped or direct == ALIGN or probe == NO_PREFILL:  # no further pass of the engine is needed
         probe = direct or cause or (RAW if trace.evidence.transform else probe)
     notes = [sided, lead]
-    if before is not None and check(before, gate=gate).status == "PASS":
+    if earlier is not None and earlier.ok:
         probe = "resync_same_revision_and_rescore"
         notes.append("the job passed before its update, so check that the new weights arrived")
     probe = probes[0] if probes else probe
-    note = "; ".join(filter(None, [*notes, aside]))
+    note = _joined(*notes, unread, aside)
     first = {**verdict.first, **{k: min(t, verdict.first.get(k, t)) for k, t in early.items()}}
     beyond = tuple((rows[i].key, t) for i, t in past)
     return Result(tuple(findings), scope, note, worst, probe, first, metrics, gate, beyond)
@@ -590,12 +764,12 @@ def calibrate(
     margin: float = 1.5,
     ratio: float = 2.0,
     min_tokens: int = 256,
-    min_prompts: int = 1,
+    min_prompts: int = PROMPTS,
 ) -> Gate:
     """Limits from runs known to be healthy: the worst of each measure, widened by margin.
 
-    Every run needs complete evidence and the same recorded environment. The limits are only
-    applied to that environment.
+    Every run needs complete evidence, enough prompts and the same recorded environment. The
+    limits are only applied to that environment, and never to the runs they come from.
     """
     runs = list(traces)
     environments = {run.evidence.environment for run in runs}
@@ -622,4 +796,6 @@ def calibrate(
         max_gap=max(2 * margin * max(stats.largest for stats in wholes), 2 * math.log(ratio)),
         environment=environments.pop(),
         source=f"{len(runs)} healthy runs, {tokens} tokens",
+        runs=tuple(sorted(filter(None, (run.evidence.run_id for run in runs)))),
+        longest=max(run.longest for run in runs),
     )

@@ -15,7 +15,7 @@ from .correction import check_correction
 from .layers import read_layers
 from .prefill import read_sglang, sglang_requests
 from .recipe import Plan, Runner, Step, plan
-from .storage import load, save
+from .storage import load, save, share
 from .trials import Decision, LocalRunner, Validation, evaluate_r3, verify, verify_r3
 
 __all__ = [
@@ -45,6 +45,7 @@ __all__ = [
     "route_id",
     "save",
     "sglang_requests",
+    "share",
     "verify",
     "verify_r3",
 ]

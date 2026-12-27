@@ -8,6 +8,7 @@ upstream code are in experiments/parity_bugs.
 import gzip
 import json
 from collections import Counter
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 
@@ -17,9 +18,9 @@ from rewardcheck import parity
 
 HOME = Path(__file__).parent / "parity_bugs"
 BUGS = {b["case"]: b for b in json.loads((HOME / "catalogue.json").read_text()) if b["case"]}
-GATE = parity.Gate(max_p99=0.15, max_tail_rate=0.05, min_tokens=4)
+GATE = parity.Gate(max_p99=0.15, max_tail_rate=0.05, min_tokens=4, min_prompts=1)
 DIFFERENT = {  # verdicts before the fix that are not the one the label asks for
-    "f02": "PASS",  # 0.022 nats of rounding stay below any limit between two engines
+    "f02": "UNKNOWN",  # the engine's scores are the trainer's in bfloat16, so nobody measured both
     "e06": "FAIL",  # one score for 15 tokens: missing evidence or a contradiction, both fit
 }
 
@@ -31,7 +32,7 @@ def captures():
     return {(row["id"], row["variant"]): row for row in rows}
 
 
-def judge(row, declared=False):
+def read(row, declared=False):
     """declared: the user vouches for equal weights where the job did not record a version."""
     ours, theirs = row["rollout_revision"], row["actor_revision"]
     if declared:
@@ -47,8 +48,11 @@ def judge(row, declared=False):
         transform=None if raw else "temperature={}, top_p={}, top_k={}".format(*settings),
     )
     names = ("prompts", "responses", "response_mask", "rollout_log_probs", "old_log_probs")
-    case = parity.from_verl({k: row[k] for k in names}, keys=row["keys"], evidence=evidence)
-    return parity.check(case, gate=GATE, prefill=row["prefill"])
+    return parity.from_verl({k: row[k] for k in names}, keys=row["keys"], evidence=evidence)
+
+
+def judge(row, declared=False):
+    return parity.check(read(row, declared), gate=GATE, prefill=row["prefill"])
 
 
 def test_every_case_has_both_sides_of_its_fix():
@@ -63,6 +67,30 @@ def test_the_fix_changes_the_verdict(case):
         report = judge(row, declared=True)
         assert report.status == wanted, report
         assert judge(row).status in (wanted, "UNKNOWN"), "less evidence must not turn a verdict"
+
+
+@pytest.mark.parametrize("case", sorted(BUGS))
+def test_no_capture_passes_once_its_evidence_is_gone(case):
+    for side in ("before", "after"):
+        row = captures()[case, side]
+        trace = read(row, declared=True)
+
+        def status(rows=trace.rows, trace=trace, prefill=row["prefill"], **lost):
+            bare = replace(trace, rows=rows, evidence=replace(trace.evidence, **lost))
+            return parity.check(bare, gate=GATE, prefill=prefill).status
+
+        for lost in (
+            {"rollout_revision": None},
+            {"actor_revision": "default"},
+            {"source": "unknown"},
+            {"source": "bypass_copy"},
+            {"source": "live_forward"},
+            {"inputs_matched": None},
+            {"raw_t1_unfiltered": None, "transform": None},
+        ):
+            assert status(**lost) != "PASS", (side, lost)
+        assert status(tuple(replace(r, actor=r.rollout) for r in trace.rows)) != "PASS", side
+        assert status(trace.rows[::-1]) == status(), side
 
 
 def test_the_first_token_reported_is_a_wrong_one():

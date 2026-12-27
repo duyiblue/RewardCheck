@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from ..gae import _coarse, _is_num, _plain
@@ -18,7 +19,20 @@ def _is_pair(value: Any) -> bool:
     return pair and bool(value[0] <= value[1])
 
 
-def _fits(grid: Any, sizes: list[int]) -> bool:
+def _named(keys: list[str]) -> str:
+    more = f" and {len(keys) - 5} more" if len(keys) > 5 else ""
+    return f" ({', '.join(keys[:5])}{more})" if keys else ""
+
+
+def in_order(value: Any, keys: Iterable[str]) -> Any:
+    """Rows named by sample ID in the order of the case. One too few or too many fits nothing."""
+    if not isinstance(value, Mapping):
+        return value
+    named = {str(key): row for key, row in value.items()}
+    return [named.pop(key, None) for key in keys] + list(named.values())
+
+
+def fits(grid: Any, sizes: list[int]) -> bool:
     """One value for every response token."""
     return [len(x) if isinstance(x, (list, tuple)) else None for x in grid] == sizes
 
@@ -37,9 +51,12 @@ def check_correction(
     weights are the ones the loss multiplies in. cap truncates the ratio exp(C - A), a pair
     (low, high) zeroes every ratio outside it instead. keep rejects tokens whose ratio leaves
     its range, mask is the response mask after that. Leave weights and cap out for a job that
-    only rejects. The rule is recomputed here from the scores. Correct weights soften a
-    mismatch, they do not make the two sides agree.
+    only rejects. Pass weights and mask as rows in the order of the case, or by sample ID where
+    the loss reads another order. The rule is recomputed here from the scores. Correct weights
+    soften a mismatch, they do not make the two sides agree.
     """
+    keys = [row.key for row in trace.rows]
+    weights, mask = in_order(weights, keys), in_order(mask, keys)
     scope = f"{trace.origin}, token-level rollout correction, cap={cap}, keep={keep}"
     if not (cap is None or _is_num(cap) or _is_pair(cap)) or not (keep is None or _is_pair(keep)):
         raise ValueError("cap is a number or a (low, high) pair, keep is a (low, high) pair")
@@ -60,14 +77,14 @@ def check_correction(
     rows, sizes = trace.rows, [len(row.mask) for row in trace.rows]
     after = [row.mask for row in rows] if mask is None else _plain(mask)
     given = [[1.0] * size for size in sizes] if weights is None else _plain(weights)
-    if not rows or not (_fits(given, sizes) and _fits(after, sizes)):
+    if not rows or not (fits(given, sizes) and fits(after, sizes)):
         return unknown("weights and mask need one value for every response token of the case")
     for row in rows:
         for a, c, kept in zip(row.rollout, row.actor, row.mask, strict=True):
             if kept and not (is_score(a) and is_score(c)):
                 return unknown("a score is no log probability, so no ratio follows from it")
     findings: list[Finding] = []
-    changed = dropped = left = total = 0
+    changed, dropped, left, total = list[str](), list[str](), 0, 0
     for row, own, marks in zip(rows, given, after, strict=True):
         touched, remaining = False, 0
         for t, kept in enumerate(row.mask):
@@ -97,13 +114,17 @@ def check_correction(
                 seen = float(x) if _is_num(x) else None
                 reason = f"weight of a token with ratio {ratio:.4g}"
                 findings.append(Finding("FAIL", "correction_weight", spot, expected, seen, reason))
-        changed += touched
-        dropped += any(row.mask) and not remaining
+        changed += [row.key] if touched else []
+        dropped += [row.key] if any(row.mask) and not remaining else []
         left += remaining
     if not left:
         findings.append(Finding("FAIL", "correction_mask", reason="no token reaches the loss"))
-    count = f"{changed} of {len(rows)} responses reweighted, {dropped} dropped entirely, "
-    count += f"{left} of {total} tokens reach the loss"
+    count = f"{len(changed)} of {len(rows)} responses reweighted{_named(changed)}, "
+    count += f"{len(dropped)} dropped entirely{_named(dropped)}, {left} of {total} tokens reach "
+    count += "the loss"
+    if trace.origin == "slime" and any(f.check == "correction_weight" for f in findings):
+        count += ". slime's REINFORCE loss weighs with the scores of the policy it trains, which "
+        count += "are not in this case"
     if findings:
         return Report(tuple(findings), scope, count)
     return Report((Finding("PASS", "correction", reason=count),), scope)

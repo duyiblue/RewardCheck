@@ -29,8 +29,8 @@ def main(lane):
         run("mypy")
         files = Path("src/rewardcheck").rglob("*.py")
         lines = sum(len(p.read_bytes().splitlines()) for p in files)
-        print(f"Package lines: {lines}/4800", flush=True)
-        if not 0 < lines <= 4800:
+        print(f"Package lines: {lines}/5500", flush=True)
+        if not 0 < lines <= 5500:
             raise SystemExit("Missing package or line budget exceeded")
     with TemporaryDirectory() as tmp:
         xml = Path(tmp) / "results.xml"

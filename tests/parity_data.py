@@ -12,7 +12,7 @@ EVIDENCE = parity.Evidence(
     inputs_matched=True,
     raw_t1_unfiltered=True,
 )
-GATE = parity.Gate(max_p99=0.15, max_tail_rate=0.05, ratio=2, min_tokens=64)
+GATE = parity.Gate(max_p99=0.15, max_tail_rate=0.05, ratio=2, min_tokens=64, min_prompts=1)
 
 
 def scores(responses=16, tokens=80, seed=0, noise=0.01):

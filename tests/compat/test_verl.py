@@ -208,7 +208,8 @@ def test_rollout_correction(config, rule):
     if weights is not None:
         assert late.problems, "the mask was rewritten"
     else:  # a job that only rejects leaves nothing but the holes in its mask
-        assert "pass the mask from before it" in parity.check(late, gate=GATE).note
+        said = parity.check(late, gate=GATE)
+        assert said.ok and "and the verdict holds with them" in said.note, said
     case = parity.from_verl(batch, evidence=EVIDENCE, mask=before)
     report = parity.check_correction(case, weights=weights, mask=mask, **rule)
     assert report.ok, report
@@ -220,3 +221,22 @@ def test_rollout_correction(config, rule):
         weights[4, 7] = weights[4, 7] + 0.5
     edited = parity.check_correction(case, weights=weights, mask=mask, **rule)
     assert [f.position for f in edited.findings] == ["sample=4 response_token=7"], edited
+
+
+def test_a_fault_that_the_rejection_hides_does_not_pass():
+    """verl drops the tokens that disagree and writes the mask back, so what is left looks sound."""
+    import torch
+    from verl.trainer.config.algorithm import RolloutCorrectionConfig
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+
+    batch = rollout(7)
+    wrong = torch.rand(batch.batch["old_log_probs"].shape, generator=torch.Generator()) < 0.2
+    batch.batch["old_log_probs"] -= 1.5 * wrong * batch.batch["response_mask"]
+    assert parity.check(parity.from_verl(batch, evidence=EVIDENCE), gate=GATE).status == "FAIL"
+    rule = RolloutCorrectionConfig(
+        rollout_is=None, rollout_rs="token_k1", rollout_rs_threshold="0.9_1.1"
+    )
+    batch, _ = compute_rollout_correction_and_add_to_batch(batch, rule)
+    after = parity.check(parity.from_verl(batch, evidence=EVIDENCE), gate=GATE)
+    assert after.metrics["all tokens"].largest < 0.11
+    assert after.status == "UNKNOWN" and "pass the mask from before it" in str(after), after

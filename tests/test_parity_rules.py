@@ -18,6 +18,8 @@ from rewardcheck.parity.triage import (
     _luck,
     _lucky,
     _mean,
+    _read,
+    _stand_out,
     chance,
     copied,
     misplaced,
@@ -276,6 +278,12 @@ def test_only_numbers_that_fit_sixteen_bits_count_as_rounded():
     assert not _is_bf16(-0.1) and not _is_bf16(-1 - 1e-9)
 
 
+def test_a_score_no_format_can_hold_is_no_copy():
+    """The lowest number of numpy's float64 does not fit the four bytes scores are compared in."""
+    rows = [row(scores=[-0.5, -1.0, -1.5, -1.7976931348623157e308], actor=[-0.6, -1.1, -1.4, -2.0])]
+    assert not copied(rows)
+
+
 def test_a_copy_is_told_from_a_stack_that_agrees_on_most_tokens():
     rng = random.Random(1)
     texts = [[-rng.expovariate(1) for _ in range(30)] for _ in range(6)]
@@ -293,3 +301,184 @@ def test_a_copy_is_told_from_a_stack_that_agrees_on_most_tokens():
     assert not copied([row(scores=[0.0, -1e-7, -1e-4, 0.0])])
     assert not copied([row(scores=texts[0][:9]), *others[1:]])
     assert copied([row(scores=[-0.11, -0.69, -0.02, -1.2])])
+    # A copy with one token of each response changed, against a stack that differs more often.
+    for size, said in ((40, "234 of 240 scores are bit-identical"), (20, "")):
+        texts = [[-rng.expovariate(1) - 0.01 for _ in range(size)] for _ in range(6)]
+        touched = [row(str(i), x, [*x[:-1], x[-1] - 1e-4]) for i, x in enumerate(texts)]
+        assert said in copied(touched) and bool(said) == bool(copied(touched))
+
+
+def halves(x, kind):
+    """x in bfloat16 or float16, rounded to the nearest, ties to even as torch does it."""
+    if kind == "float16":
+        return struct.unpack("e", struct.pack("e", x))[0]
+    bits = struct.unpack("<I", struct.pack("<f", x))[0]
+    low, high = bits & 0xFFFF, bits >> 16
+    high += low > 0x8000 or (low == 0x8000 and high & 1)
+    return struct.unpack("<f", struct.pack("<I", high << 16))[0]
+
+
+@pytest.mark.parametrize("kind", ["bfloat16", "float16"])
+def test_a_copy_in_half_precision_is_still_a_copy(kind):
+    rng = random.Random(2)
+    texts = [[-rng.expovariate(1) for _ in range(40)] for _ in range(6)]
+    rounded_copies = [row(str(i), x, [halves(y, kind) for y in x]) for i, x in enumerate(texts)]
+    assert f"are the engine's in {kind}. A copy looks like this" in copied(rounded_copies)
+    # Scores computed again and rounded afterwards land on another number here and there.
+    for size, most in ((0.03, 0.97), (0.003, 0.999)):
+        fresh = [noisy(rng, x, size) for x in texts]
+        again = [row(str(i), x, [halves(y, kind) for y in z])
+                 for i, (x, z) in enumerate(zip(texts, fresh, strict=True))]  # fmt: skip
+        same = [
+            halves(a, kind) == c for r in again for a, c in zip(r.rollout, r.actor, strict=True)
+        ]
+        assert not copied(again) and 0 < sum(same) / len(same) < most
+    one_off = [*rounded_copies[:5], row("5", texts[5], [x - 0.02 for x in texts[5]])]
+    assert not copied(one_off)
+    assert not copied([row(scores=[-0.3, -0.2], actor=[halves(-0.3, kind), halves(-0.2, kind)])])
+
+
+def single(x):
+    return struct.unpack("f", struct.pack("f", x))[0]
+
+
+def cut_bf16(x):
+    return struct.unpack(">f", struct.pack(">f", x)[:2] + b"\0\0")[0]
+
+
+SHORTER = {
+    "bfloat16": [cut_bf16, lambda x: halves(x, "bfloat16")],
+    "float16": [lambda x: halves(x, "float16")],
+    **{
+        f"{n} decimals": [
+            lambda x, n=n: round(x, n),
+            lambda x, n=n: single(round(x, n)),
+            lambda x, n=n: math.floor(x * 10**n) / 10**n,
+            lambda x, n=n: math.ceil(x * 10**n) / 10**n,
+        ]
+        for n in (2, 3, 4, 5, 6)
+    },
+}
+
+
+@pytest.mark.parametrize("name", SHORTER)
+@pytest.mark.parametrize("side", ["trainer", "engine"])
+def test_a_copy_with_fewer_digits_is_still_a_copy(name, side):
+    rng = random.Random(7)
+    texts = [[single(-rng.expovariate(1) - 0.05) for _ in range(40)] for _ in range(6)]
+
+    def judge(change, texts=texts, touched=0):
+        rows = []
+        for i, own in enumerate(texts):
+            short = [change(x) for x in own]
+            if i < touched:
+                short[3] -= 0.2
+            pair = (own, short) if side == "trainer" else (short, own)
+            rows.append(row(str(i), *pair))
+        return copied(rows)
+
+    for change in SHORTER[name]:
+        said = f"240 of 240 scores of the {side} are the "
+        assert judge(change).startswith(said) and f"'s in {name}. A copy" in judge(change)
+        # A few changed scores do not hide it, in a long capture.
+        assert judge(change, touched=6).startswith("234 of 240 scores")
+        assert not judge(change, [own[:5] for own in texts], touched=1)
+        assert judge(change, [own[:5] for own in texts])
+        # Few different numbers say nothing, they may be alike on any stack.
+        assert not judge(change, [own[:2] for own in texts])
+
+
+def test_how_many_scores_may_differ_from_a_shorter_copy():
+    def judge(size, changed, values=99):
+        own = [-0.05123456 - 0.05 * (i % values) for i in range(size)]
+        short = [round(x, 3) - (0.2 if i < changed else 0) for i, x in enumerate(own)]
+        return copied([row(scores=own, actor=short)])
+
+    # Three in a hundred, so none in a capture of 33 tokens.
+    assert judge(100, 3).startswith("97 of 100 scores of the trainer are the engine's in 3 dec")
+    assert not judge(100, 4)
+    assert judge(34, 1).startswith("33 of 34 scores") and not judge(33, 1)
+    assert judge(33, 0).startswith("33 of 33 scores")
+    # Fewer than sixteen different numbers may be alike on any stack.
+    assert judge(80, 0, values=16) and not judge(80, 0, values=15)
+
+
+def test_scores_that_agree_to_a_millionth_are_no_copy():
+    """Some stacks run the same code on both sides. Printing six decimals does not change that."""
+    rng = random.Random(10)
+    a = [[single(-rng.expovariate(1) - 0.05) for _ in range(40)] for _ in range(6)]
+    for noise in (2e-7, 1e-6, 5e-6):
+        c = [[single(x + rng.gauss(0, noise)) for x in own] for own in a]
+        printed = [[round(x, 6) for x in own] for own in c]
+        assert not copied(list(map(row, "abcdef", a, c)))
+        assert not copied(list(map(row, "abcdef", a, printed)))
+
+
+def test_two_honest_measurements_with_few_digits_are_no_copies():
+    """Each side computed its own scores, and one or both were saved with fewer digits."""
+    rng = random.Random(8)
+    a = [[-rng.expovariate(1) - 0.05 for _ in range(40)] for _ in range(6)]
+    for noise in (0.02, 0.005, 0.002):
+        c = [[x * (1 + rng.gauss(0, noise)) for x in own] for own in a]
+        for change in (cut_bf16, lambda x: halves(x, "bfloat16"), lambda x: halves(x, "float16"),
+                       lambda x: round(x, 2), lambda x: round(x, 3)):  # fmt: skip
+            theirs, ours = ([[change(x) for x in own] for own in side] for side in (c, a))
+            assert not copied(list(map(row, "abcdef", a, theirs)))
+            assert not copied(list(map(row, "abcdef", ours, theirs)))
+
+
+def test_one_later_score_repeated_sixteen_times_is_a_placeholder():
+    for sizes, says in (((8, 8), True), ((8, 7), False)):
+        rows = [row(str(i), [-0.5 - t for t in range(n)]) for i, n in enumerate(sizes)]
+        for side in ("actor", "prefill"):
+            later = {str(i): [-1.0] * n for i, n in enumerate(sizes)}
+            if side == "prefill":
+                later = {key: [(x, None) for x in own] for key, own in later.items()}
+            found, findings = _read(parity.Trace(tuple(rows)), later, side)
+            assert bool(findings) == says and len(found) == (0 if says else 15), (side, findings)
+
+
+def test_when_whole_responses_that_agree_stand_out():
+    def own(size, same=0):
+        return [(-1.0 - i, -1.0 - i - (i >= same)) for i in range(size)]
+
+    others = [own(20) for _ in range(8)]
+    for sizes, says in (((16,), True), ((15,), False), ((8, 8), True), ((8, 7), False)):
+        whole = [own(size, size) for size in sizes]
+        assert _stand_out([*whole, *others], whole) == says, sizes
+    # Where the others agree at more than half of their tokens, the stack may do so by itself.
+    whole = [own(60, 60)]
+    assert _stand_out([*whole, *[own(20, 10)] * 8], whole)
+    assert not _stand_out([*whole, *[own(20, 11)] * 8], whole)
+    # Below that it depends on how often one of so many responses agrees by chance.
+    assert _stand_out([own(16, 16), *[own(20, 9)] * 40], [own(16, 16)])
+    assert not _stand_out([own(16, 16), *[own(20, 10)] * 40], [own(16, 16)])
+    # Two different scores make a copy, one number repeated a few times does not.
+    assert copied([row(scores=[-0.5, -1.5])]) and not copied([row(scores=[-0.5] * 8)])
+
+
+def test_short_responses_that_agree_in_full_count_together():
+    rng = random.Random(9)
+
+    def rows(copies, size, share=0.0, total=64):
+        """So many exact copies, the others agree at this share of their tokens."""
+        made = []
+        for i in range(total):
+            own = [-rng.expovariate(1) - 0.05 for _ in range(size)]
+            other = [x if rng.random() < share else x - 1e-4 for x in own]
+            made.append(row(str(i), own, own if i < copies else other))
+        return made
+
+    assert "the scores of 60 of 64 responses are bit-identical" in copied(rows(60, 6))
+    assert "the scores of 8 of 64 responses are bit-identical" in copied(rows(8, 4))
+    # Three responses of four tokens are too little to say so.
+    assert not copied(rows(3, 4))
+    # Where a third of all tokens agree, some short responses agree in full by chance.
+    assert not copied(rows(2, 8, share=0.35)) and not copied(rows(0, 2, share=0.4))
+    # Most tokens agree on this stack, so whole responses do too.
+    assert not copied(rows(20, 12, share=0.9))
+    # A response the mask leaves out is no evidence for either side.
+    for copies in (4, 60):
+        mixed = rows(copies, 6)
+        mixed[60:] = [replace(r, mask=(False,) * 6) for r in mixed[60:]]
+        assert f"the scores of {copies} of 64 responses are bit-identical" in copied(mixed)

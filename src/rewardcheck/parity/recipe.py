@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -10,8 +11,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from .capture import Trace
-from .compare import Gate, Result, check
+from .capture import Trace, alike, by_name, effective, layers_of, setting
+from .compare import Gate, Result, check, too_few
 from .storage import load, rescored
 from .triage import CROSS, NO_PREFILL
 
@@ -19,26 +20,24 @@ FORMAT = "rewardcheck.plan/1"
 KINDS = ("prefill", "layer_diff", "r3")
 ROUTES = "actor_rollout_ref.rollout.enable_rollout_routing_replay=True"
 MODE = "actor_rollout_ref.actor.{}.router_replay.mode={}"
-YES = {"1": "true", "yes": "true", "on": "true"}
-
-
-def _named(option: str) -> tuple[str, str]:
-    """Name and value of a Hydra override or a command line flag."""
-    name, _, value = re.sub(r"\s+", "=", option.strip(), count=1).partition("=")
-    value = value.strip("\"'").lower()
-    return name.lstrip("+"), YES.get(value, value)
+# Files that can set an option the list does not show. verl's own trainer files leave replay off.
+FILES = re.compile(
+    r"--config-(name|path|dir)|--custom-config-path|--megatron-config-path"
+    r"|(?!-|hydra/|model_engine$)([^.]+|.*[/@].*)"  # a Hydra group, which is the name of a file
+)
+OWN = re.compile(r"(\./)?config|ppo_(megatron_|veomni_|torchtitan_)?trainer(\.yaml)?")
 
 
 def missing(options: Sequence[str], changes: Sequence[str]) -> tuple[str, ...]:
     """The changes that are not in effect yet. The last of several equal names counts."""
-    active = dict(map(_named, options))
-    return tuple(o for o in changes if active.get(_named(o)[0]) != _named(o)[1])
+    active = dict(map(setting, options))
+    return tuple(o for o in changes if not alike(active.get(setting(o)[0]), setting(o)[1]))
 
 
 def apply(options: Sequence[str], changes: Sequence[str]) -> tuple[str, ...]:
     """The options after a change: replaced where they took effect, appended where unset."""
-    new = {_named(change)[0]: change for change in changes}
-    names = [_named(option)[0] for option in options]
+    new = {setting(change)[0]: change for change in changes}
+    names = [setting(option)[0] for option in options]
     last = {name: i for i, name in enumerate(names)}
     after = [
         new.get(name, option)
@@ -64,6 +63,21 @@ def _switch(framework: str, options: Sequence[str]) -> tuple[tuple[str, ...], tu
     return (ROUTES, MODE.format(engines[0], "R3")), (ROUTES, MODE.format(engines[0], "disabled"))
 
 
+def _unlisted(options: Sequence[str], changes: Sequence[str]) -> str:
+    """Why the list may not show whether a change is in effect already."""
+    if packed := next((o for o in options if re.search(r"\s(--[A-Za-z]|\+*\w+\.[\w.]+=)", o)), ""):
+        return f"{packed.split()[0]} and others share one entry, list every option on its own"
+    named = by_name(options)
+    if files := [
+        name
+        for name in named
+        if FILES.fullmatch(name) and not OWN.fullmatch(named[name]) and not name.endswith(".py")
+    ]:  # sys.argv begins with the script
+        return f"{files[0]} picks a file that can switch it on, list the resolved options"
+    parents = [name for name in named for o in changes if setting(o)[0].startswith(f"{name}.")]
+    return f"{parents[0]} is set as a whole, list its parts" if parents else ""
+
+
 def check_limits(buckets: Sequence[str], throughput: float, peak_gib: float | None) -> None:
     if isinstance(buckets, str) or not buckets:
         raise ValueError("a certificate needs at least one bucket of new prompts")
@@ -78,7 +92,7 @@ class Step:
     name: str
     task: str  # what to measure, in words
     samples: tuple[str, ...] = ()
-    options: tuple[str, ...] = ()  # everything this run is started with
+    options: tuple[str, ...] = ()  # all that can change a score in this run
 
 
 class Runner(Protocol):
@@ -109,8 +123,7 @@ class Plan:
     @property
     def options(self) -> tuple[str, ...]:
         """What the case was started with, empty when it holds no list of options."""
-        listed = self.case.context.get("options")
-        return tuple(map(str, listed)) if isinstance(listed, (list, tuple)) else ()
+        return effective(self.case.context.get("options"))
 
     def __str__(self) -> str:
         lines = [f"{len(self.steps)} step{'s' * (len(self.steps) != 1)} for {self.result.boundary}"]
@@ -132,6 +145,7 @@ class Plan:
     def save(self, path: str | Path, case: str | Path) -> None:
         """Write the worklist. case is the directory the measured case was saved to."""
         data = {"format": FORMAT, "case": str(case), "gate": asdict(self.gate), **self._worklist()}
+        data["seal"] = _seal(data)
         Path(path).write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
     @classmethod
@@ -140,6 +154,8 @@ class Plan:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("format") != FORMAT:
             raise ValueError(f"{Path(path).name} is not a {FORMAT} file")
+        if data.get("seal") != _seal(data):
+            raise ValueError("this file was edited, limits are fixed before the trials: plan again")
         home, gate = Path(data["case"]), Gate(**data["gate"])
         case = load(home)
         result = check(case, gate=gate, **rescored(home if home.is_dir() else home.parent))
@@ -152,6 +168,12 @@ class Plan:
 _ASKED = ("allow", "buckets", "min_throughput", "max_peak_gib")  # what a plan was asked to hold
 
 
+def _seal(data: Mapping[str, Any]) -> str:
+    """Tells an edited plan from the one that was written. The case may move to another place."""
+    kept = {name: value for name, value in data.items() if name not in ("seal", "case")}
+    return hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def _objections(case: Trace, result: Result, todo: Plan, replay: Sequence[str]) -> list[str]:
     """Why replaying the experts is not worth a trial on this case."""
     if case.context.get("moe") is False:
@@ -161,11 +183,23 @@ def _objections(case: Trace, result: Result, todo: Plan, replay: Sequence[str]) 
         found.append("the case holds no list of the options it ran with, so it may be on already")
     elif not replay:
         found.append("the options name no trainer whose replay option is known here")
+    elif hidden := _unlisted(todo.options, replay):
+        found.append(f"it may be on already: {hidden}")
     elif not missing(todo.options, replay):
         reason = "it is on already, so check that the trainer consumes the recorded experts"
         found.append(reason)
+    filled, layers = layers_of(case.evidence.routes) or (0, 0)
     if case.evidence.routes is None:
         found.append("the capture holds no complete record of the experts")
+    elif (empty := layers - filled) and str(case.context.get("dense_layers")) != str(empty):
+        reason = f"the record holds experts in {filled} of {layers} layers. If the other {empty} "
+        found.append(f"{reason}have none, save the case with dense_layers={empty}")
+    # What the runs need for a pass and can only get from the case.
+    found += filter(None, [too_few(case.rows, todo.gate)])
+    if case.evidence.environment is None:
+        found.append("the capture does not say in which environment it ran")
+    if any(row.context is None for row in case.rows):
+        found.append("the capture does not hold its prompts, so no others can be shown to be new")
     if result.next_probe not in (CROSS, NO_PREFILL):
         found.append(f"the scores ask for {result.next_probe} first")
     return found
@@ -206,8 +240,9 @@ def plan(
         task += "same weights, and repeat the trainer's frozen pass"
         steps.append(Step("prefill", task, failing, options))
     if "layer_diff" in allowed and result.next_probe in (CROSS, NO_PREFILL):
-        task = "dump a few layers of this response on both sides, compare them with "
-        task += "--preset sglang_megatron --output-format json --allow-skipped-pattern '^$'"
+        task = "dump the input, attention output, router logits, chosen experts and MLP output of "
+        task += "a few layers of this response on both sides, compare them with --preset "
+        task += "sglang_megatron --output-format json --allow-skipped-pattern '^$'"
         steps.append(Step("layer_diff", task, failing[:1], options))
     if "r3" in allowed:
         notes = [f"r3 left out: {reason}" for reason in _objections(case, result, todo, replay)]
@@ -227,6 +262,9 @@ def plan(
             steps.append(Step(f"holdout_{bucket}_recipe", task, (), on))
         task = "in an isolated copy take one optimizer step, transfer the weights, capture again"
         steps.append(Step("after_update", task, (), on))
-        task = "measure throughput and peak memory at equal work, concurrency and warm-up"
+        task = "time the original and the recipe at equal work, concurrency and warm-up, and take "
+        task += "the recipe's peak memory"
         steps.append(Step("performance", task, (), on))
+        if max_peak_gib is None:
+            notes.append("no memory limit is given, and without one nothing can be certified")
     return replace(todo, steps=tuple(steps), notes=tuple(notes), recipe=recipe)

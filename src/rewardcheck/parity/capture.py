@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
@@ -26,6 +27,25 @@ SOURCES = (*FROZEN, "live_forward", "bypass_copy", "unknown")
 # until somebody numbers them.
 BLANK = {"", "none", "null", "nan", "unknown", "default"}
 FILLED = 16  # so many equal scores at one end of a response are a filler, not a measurement
+YES = {"1": "true", "yes": "true", "on": "true"}
+OPTION = re.compile(r"--?[A-Za-z]|\+*\w[\w./@-]*=")  # or it is a value of the flag before it
+# What a run is called, what it records and how it is evaluated changes no score of a batch.
+RECORDS = re.compile(
+    r"--(dump-details|(load|save)-debug-\w+-data|debug-train-only|use-wandb|use-tensorboard)"
+    r"|--(disable-)?(wandb|tb)-[\w-]+|--save(-interval|-hf)?|--(skip-)?eval-[\w-]+"
+    r"|trainer\.(project_name|experiment_name|logger|(rollout|validation)_data_dir|save_freq)"
+    r"|trainer\.(default_(local|hdfs)_dir|max_(actor|critic)_ckpt_to_keep|val_before_train)"
+    r"|trainer\.(test_freq|log_val_generations)|actor_rollout_ref\.rollout\.trace\.\w+"
+)
+# Where a run starts from. To score a case again it has to load the weights the job had by then.
+START = re.compile(r"trainer\.resume_(mode|from_path)|--(load|ckpt-step|start-rollout-id)")
+# What is a run's own business besides: its prompts, its seeds and its length.
+OWN = re.compile(
+    r"data\.((train|val)_(files|max_samples)|seed|shuffle)|trainer\.total_(epochs|training_steps)"
+    r"|(actor_rollout_ref\.actor|critic)\.optim\.total_training_steps"
+    r"|actor_rollout_ref\.rollout\.seed"
+    r"|--(prompt-data|(rollout-)?seed|rollout-shuffle|num-(rollout|epoch))|" + START.pattern
+)
 
 
 @dataclass(frozen=True)
@@ -82,8 +102,9 @@ class Row:
     tokens: tuple[int, ...] | None = None  # None once the case was shared without its text
     context: tuple[int, ...] | None = None  # the prompt, needed to replay the response
     prompt: int | None = None  # length of the prompt
-    prefix: str = ""  # anonymous name of the prompt, equal for responses that share it
+    prefix: str = ""  # anonymous name of the prompt, shared by all turns that go on from it
     bucket: str = ""
+    processed: tuple[float, ...] | None = None  # A after temperature and filters, as it was drawn
 
 
 @dataclass(frozen=True)
@@ -96,6 +117,52 @@ class Trace:
 
     def row(self, key: str) -> Row | None:
         return next((row for row in self.rows if row.key == key), None)
+
+    @property
+    def longest(self) -> int:
+        """Tokens of the longest prompt with its response, without the padding behind it."""
+        return max(((row.prompt or 0) + _end(row.mask) for row in self.rows), default=0)
+
+
+def effective(listed: Any, without: re.Pattern[str] = RECORDS) -> tuple[str, ...]:
+    """The options that can change a score, none when there is no list of them."""
+    kept, dropping = list[str](), False
+    for option in map(str, listed if isinstance(listed, (list, tuple)) else ()):
+        name, value = setting(option)
+        if without.fullmatch(name):
+            dropping = not value  # its value is the next item then, as in sys.argv
+        elif OPTION.match(option) or not dropping:
+            kept, dropping = [*kept, option], False
+    return tuple(kept)
+
+
+def setting(option: str) -> tuple[str, str]:
+    """Name and value of a Hydra override or a command line flag."""
+    name, *value = re.split(r"\s*=\s*|\s+", option.strip(" \t\n\"'"), maxsplit=1)
+    return name.lstrip("+"), "".join(value).strip("\"'")
+
+
+def by_name(options: Iterable[str]) -> dict[str, str]:
+    """Every option with its value, also where a flag and its values are items of their own."""
+    found, flag = dict[str, str](), ""
+    for option in options:
+        if flag and not OPTION.match(option):
+            found[flag] = f"{found[flag]} {option}".strip()
+            continue
+        name, value = setting(option)
+        found[name], flag = value, name if name.startswith("-") and not value else ""
+    return found
+
+
+def alike(x: str | None, y: str | None) -> bool:
+    """Whether two values of an option mean the same. None is an option that is not there."""
+    x, y = (value and YES.get(value.lower(), value.lower()) for value in (x, y))
+    return x == y
+
+
+def _end(mask: Sequence[Any]) -> int:
+    """Where the last generated token ends. What follows is padding or an observation."""
+    return max((t + 1 for t, kept in enumerate(mask) if kept), default=0)
 
 
 def place(key: str, token: int | None = None) -> str:
@@ -169,7 +236,7 @@ def _row(
                 return None, [_unknown(f"{name} has no number here", place(key, t))]
         columns.append(tuple(float(x) if _is_num(x) else math.nan for x in values))
     known = None if context is None else tuple(int(t) for t in context)
-    rollout, actor = columns
+    rollout, actor, *processed = columns
     pairs = [(a, c) for a, c, m in zip(rollout, actor, mask, strict=True) if m]
     if (run := _same_run(pairs)) >= FILLED and (run == len(pairs) or not masked):
         reason = f"{run} tokens in a row hold the same two scores, "
@@ -184,6 +251,7 @@ def _row(
         context=known,
         prompt=prompt if known is None else len(known),
         bucket=bucket,
+        processed=processed[0] if processed else None,
     )
     return row, []
 
@@ -191,12 +259,22 @@ def _row(
 def _trace(
     rows: Iterable[Row], evidence: Evidence, problems: Iterable[Finding], origin: str
 ) -> Trace:
-    """Give equal prompts one anonymous name, so independent prompts can be counted later."""
+    """Name the prompts, so independent ones can be counted later.
+
+    Equal prompts share a name. So do the turns of a conversation, whose prompts go on from one
+    another.
+    """
+    rows = tuple(rows)
+    start, first = tuple[int, ...](), dict[tuple[int, ...], tuple[int, ...]]()
+    for prompt in sorted({row.context for row in rows if row.context}):
+        # In this order whatever goes on from a prompt comes right after it.
+        start = start if start and prompt[: len(start)] == start else prompt
+        first[prompt] = start
     names: dict[tuple[int, ...], str] = {}
     named = [
         row
         if row.context is None
-        else replace(row, prefix=names.setdefault(row.context, f"p{len(names)}"))
+        else replace(row, prefix=names.setdefault(first.get(row.context, ()), f"p{len(names)}"))
         for row in rows
     ]
     return Trace(tuple(named), evidence, tuple(problems), origin)
@@ -205,9 +283,8 @@ def _trace(
 def _by_name(buckets: Mapping[Any, str] | None, names: Iterable[str]) -> tuple[dict[str, str], str]:
     """The buckets by sample name, and why they cannot be used."""
     named = {str(key): bucket for key, bucket in (buckets or {}).items()}
-    lost = named.keys() - set(names)
-    reason = f"a bucket is named for a sample that is not here: {min(lost)}" if lost else ""
-    return named, reason
+    lost = len(named.keys() - set(names))  # the names may be private, so only count them
+    return named, f"{lost} of the buckets name a sample that is not here" if lost else ""
 
 
 def from_arrays(
@@ -223,24 +300,27 @@ def from_arrays(
     evidence: Evidence | None = None,
     origin: str = "arrays",
     lengths: Sequence[int] | None = None,
+    processed: Any = None,
 ) -> Trace:
     """Pair the scores of any trainer, one row per response, padded or not.
 
     rollout holds A, actor holds C, mask is 1 on the tokens the engine generated. responses and
     prompts are the token IDs the trainer scored, prompts without padding. engine_ids are the
     prompt and response IDs the engine itself reported. With all three the inputs are compared
-    here and inputs_matched no longer has to be declared.
+    here and inputs_matched no longer has to be declared. processed is for engines that report
+    two scores of a token, the raw one as A and here the one after temperature and filters.
     """
     evidence = evidence or Evidence()
     given = {"responses": responses, "prompts": prompts, "engine_ids": engine_ids, "mask": mask}
     plain = {name: _plain(value) for name, value in given.items() if value is not None}
-    rollout, actor = _split(rollout), _split(actor)
-    count = len(actor)
+    columns = {"rollout_log_probs": _split(rollout), "old_log_probs": _split(actor)}
+    columns |= {} if processed is None else {"processed": _split(processed)}
+    count = len(columns["old_log_probs"])
     names = [str(k) for k in (range(count) if keys is None else _plain(keys))]
     named, reason = _by_name(buckets, names)
-    if len(rollout) != count or any(len(value) != count for value in plain.values()):
+    if any(len(value) != count for value in (*columns.values(), *plain.values())):
         reason = "the columns hold different sample counts"
-    elif any(_is_num(_plain(row)) for column in (rollout, actor) for row in column):
+    elif any(_is_num(_plain(row)) for column in columns.values() for row in column):
         reason = "the scores need one row per response"
     elif len(names) != count:
         reason = f"{len(names)} sample IDs for {count} responses"
@@ -256,7 +336,7 @@ def from_arrays(
             plain[name][i] if name in plain else None
             for name in ("responses", "prompts", "engine_ids")
         )
-        scores = {"rollout_log_probs": rollout[i], "old_log_probs": actor[i]}
+        scores = {name: column[i] for name, column in columns.items()}
         if "mask" in plain:
             marks = plain["mask"][i]
         else:
@@ -267,7 +347,7 @@ def from_arrays(
         rows += [row] if row else []
         problems += found
         # Padding after the last generated token is not something the engine produced.
-        end = max((t + 1 for t, m in enumerate(row.mask) if m), default=0) if row else 0
+        end = _end(row.mask) if row else 0
         if engine is not None and tokens is not None and end:
             # Without the prompt the response can still be compared, at the end of what it read.
             before = context or ()
@@ -276,6 +356,13 @@ def from_arrays(
             split = _divergence(key, theirs, ours, len(before), "the engine and the trainer")
             problems += [split] if split else []
         compared &= not end or None not in (tokens, context, engine)
+    if "mask" not in plain and len({len(row.mask) for row in rows}) == 1:
+        # Padded rows have one length and end in zeros. A sure end token is one zero, not several.
+        both = [zip(row.rollout[::-1], row.actor[::-1], strict=True) for row in rows]
+        blank = [sum(takewhile(bool, (pair == (0, 0) for pair in own))) for own in both]
+        if sum(max(0, count - 1) for count in blank) >= FILLED // 2:
+            reason = f"the rows end in {sum(blank)} zeros on both sides, is that padding? "
+            problems.append(_unknown(f"{reason}Pass the mask"))
     if compared and rows and evidence.inputs_matched is None and not problems:
         evidence = replace(evidence, inputs_matched=True)
     return _trace(rows, evidence, problems, origin)
@@ -373,9 +460,11 @@ def route_id(routes: Iterable[Any], positions: Iterable[int]) -> str | None:
     """One name for the experts every sample used, or None when any position is not recorded.
 
     routes holds one array per sample with a row of expert IDs per input position. Engines
-    report a position they did not record as all zeros.
+    report what they did not record as zeros. In a (positions, layers, experts) array a layer
+    has to be filled at every position or at none, and the name says how many layers are filled.
     """
     seal, blank = hashlib.sha256(), hashlib.sha256().digest()
+    layers: set[tuple[bool | None, ...]] = set()
     for value, count in zip(routes, positions, strict=True):
         if hasattr(value, "detach"):
             value = value.detach().cpu().numpy()
@@ -389,11 +478,42 @@ def route_id(routes: Iterable[Any], positions: Iterable[int]) -> str | None:
             cut = [raw[i * width : (i + 1) * width] for i in range(count)]
         else:
             cut = [bytes(repr(_cells(row)), "ascii") if any(_cells(row)) else b"" for row in value]
-        if not all(piece.strip(b"\0") for piece in cut):
+        layers.add(_filled(value))
+        if not all(piece.strip(b"\0") for piece in cut) or len(layers) > 1:
             return None
         for piece in cut:
             seal.update(piece)
-    return None if seal.digest() == blank else f"sha256:{seal.hexdigest()[:16]}"
+    kept = next(iter(layers), ())
+    if seal.digest() == blank or None in kept:
+        return None
+    held = f" layers={kept.count(True)}/{len(kept)}" if kept else ""
+    return f"sha256:{seal.hexdigest()[:16]}{held}"
+
+
+def layers_of(routes: str | None) -> tuple[int, int] | None:
+    """In how many of how many layers route_id found experts, None where the name does not say."""
+    found = re.search(r" layers=(\d+)/(\d+)$", routes or "")
+    return (int(found[1]), int(found[2])) if found else None
+
+
+def _filled(value: Any) -> tuple[bool | None, ...]:
+    """Per layer whether its experts are recorded, None where that changes with the position.
+
+    Nothing for a layout without layers, or with one expert each: 0 may be that expert.
+    """
+    if isinstance(value, (list, tuple)):
+        rows = [[_cells(layer) for layer in row] for row in value if isinstance(row, (list, tuple))]
+        if len(rows) != len(value) or {len(cells) for row in rows for cells in row} <= {0, 1}:
+            return ()
+        if len({len(row) for row in rows}) > 1:
+            return (None,)
+        used = [[any(cells) for cells in row] for row in rows]
+    elif getattr(value, "ndim", 0) == 3 and value.shape[2] > 1:
+        used = (value != 0).any(axis=2).tolist()
+    else:
+        return ()
+    columns = zip(*used, strict=True)
+    return tuple(any(own) if any(own) == all(own) else None for own in map(tuple, columns))
 
 
 def _pairing(produced: list[Any], trained: list[Any]) -> tuple[list[int], str]:
@@ -461,16 +581,20 @@ def from_slime(
         kept = _plain(sample.get("loss_masks"))
         # slime zeroes the mask of a removed sample after the rollout dump was written.
         used = [0] * size if made.get("remove_sample") else marks
-        if kept is not None and list(kept) != list(used):
+        if kept is None:
+            problems.append(_unknown("the train dump holds no loss_masks", place(key)))
+            continue
+        if list(kept) != list(used):
             off = next((t for t, (x, y) in enumerate(zip(kept, used, strict=False)) if x != y), 0)
             problems.append(_fail("the loss mask changed on the way to training", place(key, off)))
             continue
-        if recorded and not any(used) and made.get("rollout_routed_experts") is None:
-            marks = used  # slime replays expert 0 everywhere for such a sample
-        else:
-            named.append(spot)
         scores = {"rollout_log_probs": made.get("rollout_log_probs")}
         scores["log_probs"] = sample.get("log_probs")
+        if recorded and not any(used) and made.get("rollout_routed_experts") is None:
+            # slime replays expert 0 everywhere for such a sample, so C says nothing about A.
+            marks, scores["rollout_log_probs"] = used, [math.nan] * size
+        else:
+            named.append(spot)
         bucket = chosen.get(key, "")
         row, issues = _row(key, scores, marks, ours[start:], ours[:start], start, bucket)
         problems += issues
@@ -480,7 +604,7 @@ def from_slime(
             problems.append(_fail(reason, place(key)))
         elif row is not None and sent is not None:
             gaps = enumerate(zip(row.rollout, sent, row.mask, strict=True))
-            moved = [t for t, (x, y, m) in gaps if m and not _alike(x, y)]
+            moved = [t for t, (x, y, m) in gaps if m and not _near(x, y)]
             if moved:
                 reason = "the trainer received another rollout score than the engine recorded"
                 problems.append(_fail(reason, place(key, moved[0])))
@@ -511,7 +635,7 @@ def from_slime(
     return _trace(rows, evidence, problems, origin)
 
 
-def _alike(x: float, y: Any) -> bool:
+def _near(x: float, y: Any) -> bool:
     return _is_num(y) and abs(x - y) <= 1e-5 + 1e-6 * abs(x)
 
 

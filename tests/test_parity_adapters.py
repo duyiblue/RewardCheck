@@ -2,12 +2,14 @@ import json
 import math
 import random
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from parity_data import EVIDENCE, GATE, scores, slime, trace, verl
 
 from rewardcheck import parity
+from rewardcheck.parity.storage import LATER, rescored
 
 
 class Tensor:
@@ -257,6 +259,16 @@ def test_a_sample_removed_from_training_is_still_compared():
     case = parity.from_slime(rollout, train, evidence=EVIDENCE)
     result = parity.check(case, gate=GATE)
     assert result.ok and "(1 fully masked)" in str(result) and case.evidence.routes, result
+    assert not result.note, result  # it is no token the mask hides
+
+
+def test_a_dump_without_the_training_mask_is_incomplete():
+    rollout, train = slime(*scores(responses=4, tokens=60))
+    train["samples"][2]["loss_masks"] = None
+    result = parity.check(parity.from_slime(rollout, train, evidence=EVIDENCE), gate=GATE)
+    assert (result.status, result.next_probe) == ("UNKNOWN", "complete_the_capture"), result
+    assert "the train dump holds no loss_masks" in reasons(result)
+    assert result.findings[0].position == "sample=2"
 
 
 def test_slime_versions_and_schedule_are_evidence():
@@ -322,6 +334,66 @@ def test_expert_routes_have_a_name_only_when_complete():
     assert parity.route_id([[[1]]], [2]) is None and parity.route_id([None], [1]) is None
 
 
+class Cube:
+    """The part of a NumPy array of (positions, layers, experts) that route_id reads."""
+
+    ndim = 3
+
+    def __init__(self, rows):
+        self.rows, self.shape = rows, (len(rows), len(rows[0]), len(rows[0][0]))
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __ne__(self, other):
+        return Cube([[[x != other for x in layer] for layer in row] for row in self.rows])
+
+    __hash__ = None
+
+    def any(self, axis):
+        assert axis == 2
+        return Cube([[[any(layer)] for layer in row] for row in self.rows])
+
+    def tolist(self):
+        return [[layer[0] for layer in row] for row in self.rows]
+
+    def tobytes(self):
+        return bytes(x for row in self.rows for layer in row for x in layer)
+
+
+@pytest.mark.parametrize("kind", [list, Cube])
+def test_a_layer_is_recorded_everywhere_or_nowhere(kind):
+    """An engine that recorded a layer at some positions only would replay expert 0 at the rest."""
+
+    def name(edit=None, others=()):
+        rows = [[[1 + t % 5, layer] for layer in range(1, 5)] for t in range(6)]
+        for t, layer in edit or ():
+            rows[t][layer] = [0, 0]
+        samples = [rows, *others]
+        return parity.route_id(map(kind, samples), map(len, samples))
+
+    whole = name()
+    assert whole.startswith("sha256:") and whole.endswith(" layers=4/4")
+    dense = [(t, layer) for t in range(6) for layer in (0, 3)]
+    assert name(dense).endswith(" layers=2/4")  # the first and the last layer have no experts
+    assert name([(4, 1)]) is None and name([*dense, (0, 2)]) is None
+    assert name([(t, layer) for t in range(6) for layer in range(4)]) is None
+    other = [[[0, 0], *[[2, 3]] * 3]] * 4
+    assert name(others=[other]) is None  # the samples disagree on which layers there are
+    assert name([(t, 0) for t in range(6)], [other]).endswith(" layers=3/4")
+
+
+def test_one_expert_for_every_token_may_be_the_first():
+    """With top-1 routing expert 0 cannot be told from a layer that was not recorded."""
+    rows = [[[t % 2], [1]] for t in range(6)]
+    for value in (rows, Cube(rows)):
+        assert parity.route_id([value], [6]).startswith("sha256:")
+        assert "layers" not in parity.route_id([value], [6])
+    assert "layers" not in parity.route_id([[[[], [3]], [[], [4]]]], [2])
+    uneven = [[[1, 2]] * 2, [[1, 2]] * 3]
+    assert parity.route_id([uneven], [2]) is None
+
+
 def test_every_position_of_an_array_of_experts_counts():
     """A NumPy array gives its bytes, here one byte per expert and four experts per token."""
 
@@ -382,6 +454,42 @@ def test_a_saved_case_can_be_shared_without_its_text(tmp_path):
         parity.load(path)
 
 
+def test_what_the_loss_read_is_kept_next_to_the_scores(tmp_path):
+    a, c, ids, prompts = scores(responses=3, tokens=60)
+    case = trace(a, c, ids, prompts, keys=["x", "y", "z"])
+    ones = [[1] * len(row) for row in ids]
+    weights = {key: [0.5 + i] * len(ids[i]) for i, key in reversed([*enumerate("xyz")])}
+    advantages = [[0.25] * len(row) for row in ids]
+    advantages[2][1] = math.nan
+    given = {"weights": weights, "corrected_mask": ones, "advantages": advantages}
+    parity.save(case, tmp_path / "run", per_token=given, framework="verl")
+    copy = parity.share(tmp_path / "run", tmp_path / "copy")
+    for file in (tmp_path / "run/manifest.json", copy):
+        samples = json.loads(file.read_text())["samples"]
+        assert [s["weights"][0] for s in samples] == [0.5, 1.5, 2.5]
+        assert samples[1]["corrected_mask"] == ones[1] and samples[2]["advantages"][1] == "nan"
+    read = {s["key"]: s["weights"] for s in samples}  # a reader can judge the correction again
+    report = parity.check_correction(parity.load(copy), weights=read, cap=2.0)
+    assert report.status == "FAIL" and report.findings[0].check == "correction_weight"
+    for wrong in ({"weights": ones[:2]}, {"weights": ids[0]}, {"responses": ids}):
+        with pytest.raises(ValueError, match="one per token"):
+            parity.save(case, tmp_path / "none", per_token=wrong)
+    assert not (tmp_path / "none").exists()
+
+
+def test_a_nested_config_is_saved_as_a_list_of_options(tmp_path):
+    config = {
+        "model_engine": "megatron",
+        "trainer": {"logger": ["console"], "unset": {}},
+        "actor": {"replay": {"mode": None, "on": True}},
+    }
+    flat = ["model_engine=megatron", "trainer.logger=['console']"]
+    flat += ["actor.replay.mode=None", "actor.replay.on=True"]
+    parity.save(trace(*scores()), tmp_path, options=config, job_options=["actor.replay.on=true"])
+    context = parity.load(tmp_path).context
+    assert context == {"options": flat, "job_options": ["actor.replay.on=true"]}
+
+
 def test_problems_travel_with_a_saved_case(tmp_path):
     a, c, ids, prompts = scores(responses=3, tokens=60)
     engine = [[*p, *r] for p, r in zip(prompts, ids, strict=True)]
@@ -411,7 +519,9 @@ def test_sglang_requests_and_replies():
 
     expected = {"1": list(zip(a[1], ids[1], strict=True))}
     assert parity.read_sglang(case, reply()) == expected
-    assert parity.read_sglang(case, reply("default", start=0)) == expected
+    for silent in ("default", None):  # SGLang numbers its weights only when it is told to
+        with pytest.warns(UserWarning, match="1 of the replies name no weight version.* 17"):
+            assert parity.read_sglang(case, reply(silent, start=0)) == expected
     bare = reply(start=0)  # nothing but the response, and one score left out
     listed = bare["1"]["meta_info"]["input_token_logprobs"]
     listed[:] = [[None, ids[1][0], None], *listed[len(prompts[1]) + 1 :]]
@@ -452,8 +562,62 @@ def test_shapes_that_do_not_fit():
     assert "is missing" in text(actor=[c[0], None, c[2]], responses=None)
     assert "one row per response" in text(rollout=a[0][:3], actor=c[0][:3], responses=None)
     assert "one row per response" in text(actor=Tensor(c[0][:3]))
-    assert "not here: x" in text(buckets={"0": "long", "x": "long"})
+    lost = text(buckets={"0": "long", "user-4711": "long"})
+    assert "1 of the buckets name a sample that is not here" in lost and "4711" not in lost
     assert "different sample counts" in text(rollout=[], actor=[])
+
+
+def test_a_row_that_could_not_be_read_is_reported_once():
+    a, c, ids, prompts = scores(responses=3, tokens=60)
+    engine = [[*p, *r] for p, r in zip(prompts, ids, strict=True)]
+    given = {"responses": ids, "prompts": prompts, "engine_ids": engine, "evidence": EVIDENCE}
+    broken = parity.from_arrays(rollout=[a[0], a[1][:-1], a[2]], actor=c, **given)
+    assert [row.key for row in broken.rows] == ["0", "2"] and len(broken.problems) == 1, broken
+    # A response the mask leaves out reached no loss, so it does not matter what the engine read.
+    engine[1] = [9, 9, 9]
+    mask = [[int(i != 1)] * len(row) for i, row in enumerate(ids)]
+    whole = parity.from_arrays(rollout=a, actor=c, mask=mask, **given)
+    assert not whole.problems and whole.evidence.inputs_matched
+    assert replace(whole, rows=whole.rows[1:2]).longest == len(prompts[1])
+    unsaid = replace(whole.rows[0], prompt=None)
+    assert (
+        replace(whole, rows=(unsaid,)).longest == len(ids[0])
+        and replace(whole, rows=()).longest == 0
+    )
+
+
+def test_padding_without_a_mask_is_asked_about():
+    """Padded columns agree on every zero, which waters down whatever the tokens say."""
+    a, c, ids, prompts = scores(responses=6, tokens=60)
+    long = max(map(len, ids))
+    wide = {
+        name: [[*row, *[0] * (long - len(row))] for row in rows]
+        for name, rows in (("rollout", a), ("actor", c), ("responses", ids))
+    }
+    case = parity.from_arrays(**wide, prompts=prompts, evidence=EVIDENCE)
+    result = parity.check(case, gate=GATE)
+    assert (result.status, result.next_probe) == ("UNKNOWN", "complete_the_capture"), result
+    assert "is that padding? Pass the mask" in reasons(result)
+    mask = [[int(t < len(row)) for t in range(long)] for row in ids]
+    given = parity.from_arrays(**wide, mask=mask, prompts=prompts, evidence=EVIDENCE)
+    assert parity.check(given, gate=GATE).ok
+    # A few short rows stay below what one row alone would show.
+    for zeros, status in ((1, "PASS"), (2, "PASS"), (3, "UNKNOWN")):
+        rows = [[[*row[:30], *[0.0] * zeros] for row in side] for side in (a, c)]
+        case = parity.from_arrays(rollout=rows[0], actor=rows[1], evidence=EVIDENCE)
+        assert parity.check(case, gate=GATE).status == status, zeros
+    # Eight zeros beyond the first of every row are too many, seven are not.
+    for lost, status in (((3, 3, 3, 2), "PASS"), ((3, 3, 3, 3), "UNKNOWN")):
+        rows = [
+            [[*row[: 30 - n], *[0.0] * n] for row, n in zip(side, lost, strict=False)]
+            for side in (a, c)
+        ]
+        case = parity.from_arrays(rollout=rows[0], actor=rows[1], evidence=EVIDENCE)
+        assert parity.check(case, gate=GATE).status == status, lost
+    # Rows of their own length were not padded, whatever they end in.
+    ends = [[[*row, *[0.0] * 5] for row in side] for side in (a, c)]
+    assert parity.check(parity.from_arrays(rollout=ends[0], actor=ends[1], evidence=EVIDENCE),
+                        gate=GATE).ok  # fmt: skip
 
 
 def test_buckets_are_found_by_the_name_or_the_number_of_a_sample():
@@ -546,3 +710,292 @@ def test_a_missing_column_does_not_hide_a_broken_one():
     assert result.status == "FAIL" and result.worst == "sample=b", result
     assert f"{2 * size} rollout_log_probs for {size} response tokens" in str(result)
     assert "missing old_log_probs" in str(result)
+
+
+def test_prompts_are_counted_by_where_they_start(tmp_path):
+    a, c, ids, prompts = scores()
+    gate = replace(GATE, min_prompts=8)
+
+    def judge(asked, **more):
+        return parity.check(trace(a, c, ids, asked, **more), gate=gate)
+
+    # The turns of one conversation go on from one another, in whatever order they are listed.
+    turns = [[1, 2, 3, *range(100, 100 + 40 * (i * 7 % 16))] for i in range(16)]
+    result = judge(turns)
+    assert (result.status, result.next_probe) == ("UNKNOWN", "collect_more_responses")
+    assert "1 independent prompt, a pass needs at least 8" in str(result)
+    assert judge([[i % 8, 5, *[7] * (i // 8)] for i in range(16)]).ok
+    assert "7 independent prompts, a pass needs" in str(
+        judge([[i % 7, 5, *[7] * (i // 7)] for i in range(16)])
+    )
+    # Prompts that only begin alike are different ones.
+    assert judge([[1, 2, 3, 100 + i] for i in range(16)]).ok
+    assert "2 independent prompts" in str(judge([[]] * 8 + [[4]] * 8))
+    # A response that the mask leaves out as a whole brings no prompt.
+    mask = [[int(i < 7)] * len(row) for i, row in enumerate(ids)]
+    assert "7 independent prompts, a pass" in str(judge(prompts, mask=mask))
+
+    # Where the prompts are at hand, they count and not the names in the file.
+    parity.save(trace(a, c, ids, [[5, 6, 7]] * 16), tmp_path)
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    for i, sample in enumerate(manifest["samples"]):
+        sample["prefix"] = f"p{i}"
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    assert "1 independent prompt," in str(parity.check(parity.load(tmp_path), gate=gate))
+
+    # Prompts nobody recorded are not counted, and do not undo the others.
+    case = trace(a, c, ids, prompts)
+    for recorded, count in ((8, None), (7, 7), (1, 1), (0, 0)):
+        rows = [r if i < recorded else replace(r, context=None, prefix="")
+                for i, r in enumerate(case.rows)]  # fmt: skip
+        result = parity.check(replace(case, rows=tuple(rows)), gate=gate)
+        said = f"{count} independent prompt{'s' * (count != 1)} on record, a pass needs at least 8"
+        assert result.ok if count is None else said in str(result), result
+
+
+def whole(file):
+    """Every whole number of a JSON file."""
+
+    def inside(x):
+        inner = x.values() if isinstance(x, dict) else x if isinstance(x, list) else ()
+        return [x] if type(x) is int else [n for item in inner for n in inside(item)]
+
+    return inside(json.loads(file.read_text()))
+
+
+def test_a_shared_case_gives_the_same_report_and_holds_no_token(tmp_path):
+    a, c, ids, prompts = scores(responses=6, tokens=80, seed=4)
+    ids = [[t + 70000 for t in row] for row in ids]
+    prompts = [[t + 70000 for t in row] for row in prompts]
+    c = [[x - 0.6 if t % 3 else x for t, x in enumerate(row)] for row in c]
+    mask = [[int(t != 5) for t in range(len(row))] for row in ids]
+    home = tmp_path / "run"
+    secret = {"options": ["--wandb-key", "abc123"], "job_options": ["--wandb-key=abc123"]}
+    kept = {
+        "framework": "slime", "framework_commit": "7acc881", "engine": "sglang", "moe": True,
+        "engine_commit": "75665ba", "device": "8xH100", "precision": "bf16", "split": "probe",
+        "parallel": {"tp": 2, "ep": 4}, "weight_receipt": "17 on 2 replicas", "baseline": "b1",
+    }  # fmt: skip
+    parity.save(trace(a, c, ids, prompts, mask=mask), home, **secret, host="node-7", **kept)
+    b = {f"s{i}": [[x - 0.001, t] for x, t in zip(a[i], ids[i], strict=True)] for i in range(6)}
+    b["s0"][5] = [None, None]  # an observation nobody scored
+    later = {"prefill": b, "prefill_again": {"s1": b["s1"]}, "actor_again": {"s1": c[1]}}
+    for name, value in later.items():
+        (home / f"{name}.json").write_text(json.dumps(value))
+    (home / "report.json").write_text('"70001"')
+
+    path = parity.share(home, tmp_path / "new/shared")
+    copy = path.parent
+    assert path.name == "manifest.json"
+    assert {file.name for file in copy.iterdir()} == {
+        "manifest.json",
+        *(f"{x}.json" for x in later),
+    }
+
+    assert parity.load(copy).context == kept
+    assert not [file for file in copy.iterdir() if "abc123" in file.read_text()]
+
+    # The token IDs start at 70,000.
+    assert max(whole(home / "prefill.json")) >= 70000
+    assert max(n for file in copy.iterdir() for n in [0, *whole(file)]) < 99
+    mine, theirs = (
+        parity.check(parity.load(place), gate=GATE, **rescored(place)) for place in (home, copy)
+    )
+    assert mine == theirs and mine.status == "FAIL"
+    assert mine.next_probe == "check_weights_then_compare_layers_and_routing", mine
+    assert {"A/B", "B/B", "C/C"} <= theirs.metrics.keys()
+
+    # What is there already may hold token IDs, and nothing can be compared without them.
+    for source, place, text in (
+        (home, home, "not empty"), (home / "manifest.json", copy, "not empty"),
+        (copy, tmp_path / "again", "cannot be compared"),
+    ):  # fmt: skip
+        with pytest.raises(ValueError, match=text):
+            parity.share(source, place)
+    assert not (tmp_path / "again").exists()
+
+
+def test_a_shared_copy_holds_only_what_it_lists(tmp_path):
+    """Whatever else a file next to the scores spells, names of people and tokens stay behind."""
+    a, c, ids, prompts = scores(responses=4, tokens=60)
+    ids = [[t + 70000 for t in row] for row in ids]
+    people = [f"{name}@corp" for name in ("ann", "bob", "cid", "dee")]
+    buckets = {name: f"customer {i // 2}" for i, name in enumerate(people)}
+    case = trace(a, c, ids, prompts, keys=people, buckets=buckets)
+    weights = [[1.0 if x < -1 else math.nan for x in row] for row in a]
+    home = tmp_path / "run"
+    parity.save(case, home, per_token={"weights": weights}, framework="slime", owner="ann@corp")
+    # Pairs with the token ID are what an engine returns, and one more field is easily added.
+    again = {f"s{i}": [[x, t] for x, t in zip(c[i], ids[i], strict=True)] for i in range(4)}
+    (home / "actor_again.json").write_text(json.dumps(again))
+    manifest = json.loads((home / "manifest.json").read_text())
+    manifest["samples"][0]["text"] = manifest["note"] = "asked by ann@corp"
+    manifest["samples"][1]["prefix"] = "ann@corp"
+    (home / "manifest.json").write_text(json.dumps(manifest))
+    copy = parity.share(home, tmp_path / "copy").parent
+    for file in copy.iterdir():
+        assert "corp" not in file.read_text() and "customer" not in file.read_text()
+        assert max([0, *whole(file)]) < 99
+    shared = json.loads((copy / "manifest.json").read_text())
+    assert shared.keys() == manifest.keys() - {"note"}
+    assert [s["bucket"] for s in shared["samples"]] == ["b0", "b0", "b1", "b1"]
+    assert [s["prefix"] for s in shared["samples"]] == ["p0", "p1", "p2", "p3"]
+    kept = {"key", "prefix", "prompt", "bucket", "mask", "rollout", "actor", "weights"}
+    assert all(sample.keys() == kept for sample in shared["samples"])
+    assert shared["samples"][2]["weights"] == manifest["samples"][2]["weights"]
+    assert set(json.loads((copy / "actor_again.json").read_text())["s1"]) == {None}
+    # Without the tokens a name written into the file is all there is, and it stays behind too.
+    (home / "tokens.json").unlink()
+    (home / "actor_again.json").unlink()
+    assert [row.prefix for row in parity.load(home).rows][1] == "ann@corp"
+    parity.share(home, tmp_path / "copy without tokens")
+    text = (tmp_path / "copy without tokens/manifest.json").read_text()
+    assert "corp" not in text and json.loads(text)["samples"][1]["prefix"] == "p1"
+
+
+def test_padding_filled_with_a_token_id_is_not_kept(tmp_path):
+    """Early versions of verl padded the scores of the engine like the responses."""
+    a, c, ids, prompts = scores(responses=4, tokens=60)
+    long, pad = max(map(len, ids)) + 3, 70001
+    wide = [[[*row, *[pad] * (long - len(row))] for row in side] for side in (a, c, ids)]
+    mask = [[int(t < len(row)) for t in range(long)] for row in ids]
+    case = trace(*wide, prompts, mask=mask, processed=wide[0])
+    home = parity.save(case, tmp_path / "run").parent
+    copy = parity.share(home, tmp_path / "copy").parent
+    assert pad not in whole(home / "manifest.json") and pad not in whole(copy / "manifest.json")
+    results = [parity.check(one, gate=GATE) for one in (case, parity.load(home), parity.load(copy))]
+    assert results[0].ok and not results[0].note, results[0]
+    for result in results[1:]:
+        assert (result.status, result.note) == ("PASS", "")
+        assert result.metrics == results[0].metrics
+    kept = [row.rollout[: len(x)] for row, x in zip(parity.load(copy).rows, a, strict=True)]
+    assert kept == list(map(tuple, a))
+
+
+@pytest.mark.parametrize("name", ["rollout", "actor", "processed", *LATER])
+@pytest.mark.parametrize("token", [1, 4711])
+def test_a_token_id_in_place_of_a_score_is_not_shared(tmp_path, name, token):
+    a, c, ids, prompts = scores(responses=2, tokens=60)
+    home = tmp_path / "run"
+    parity.save(trace(a, c, ids, prompts, processed=a), home)
+    if name in LATER:
+        side = {f"s{i}": list(row) for i, row in enumerate(c)}
+        side["s1"][7] = token
+        if name != "actor_again":
+            side = {k: [[x, t] for x, t in zip(v, ids[int(k[1])], strict=True)]
+                    for k, v in side.items()}  # fmt: skip
+        (home / f"{name}.json").write_text(json.dumps(side))
+    else:
+        manifest = json.loads((home / "manifest.json").read_text())
+        manifest["samples"][1][name][7] = token
+        (home / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="whole number above 0, which may be a token ID"):
+        parity.share(home, tmp_path / "copy")
+    assert not (tmp_path / "copy").exists()
+
+
+def test_a_shared_copy_says_that_the_run_differs_from_its_job(tmp_path):
+    a, c, ids, prompts = scores(responses=4, tokens=60)
+    run = {"options": ["rollout.top_p=1.0", "secret=1"], "job_options": ["rollout.top_p=0.95"]}
+    parity.save(trace(a, c, ids, prompts), tmp_path / "run", **run)
+    first = parity.share(tmp_path / "run", tmp_path / "copy").parent
+    second = parity.share(first, tmp_path / "copy of the copy").parent
+    notes = [
+        parity.check(parity.load(home), gate=GATE).note
+        for home in (tmp_path / "run", first, second)
+    ]
+    assert "this run had rollout.top_p=1.0 instead of" in notes[0]
+    assert "this run had 2 other options, which this shared copy does not name" in notes[1]
+    assert notes[1] == notes[2] and "top_p" not in (second / "manifest.json").read_text()
+    one = replace(trace(a, c, ids, prompts), context={"job_differs": 1})
+    said = "this run had 1 other option, which this shared copy does not name"
+    assert said in parity.check(one, gate=GATE).note
+    same = {"options": ["rollout.n=8"], "job_options": ["rollout.n=8"]}
+    parity.save(trace(a, c, ids, prompts), tmp_path / "same", **same)
+    alike = parity.share(tmp_path / "same", tmp_path / "same copy").parent
+    assert not parity.load(alike).context
+    assert not parity.check(parity.load(alike), gate=GATE).note
+
+
+def test_a_prefill_with_invalid_scores_is_shared_as_it_is(tmp_path):
+    a, c, ids, prompts = scores(responses=2, tokens=60)
+    parity.save(trace(a, c, ids, prompts), tmp_path / "run")
+    b = {f"s{i}": [list(p) for p in zip(a[i], ids[i], strict=True)] for i in range(2)}
+    b["s1"][4][0] = math.nan
+    (tmp_path / "run/prefill.json").write_text(json.dumps(b))
+    (tmp_path / "shared").mkdir()  # an empty directory is fine
+    parity.share(tmp_path / "run", tmp_path / "shared")
+    said = [
+        str(parity.check(parity.load(home), gate=GATE, **rescored(home)))
+        for home in (tmp_path / "run", tmp_path / "shared")
+    ]
+    assert said[0] == said[1] and "sample=s1 response_token=4" in said[0], said
+
+
+@pytest.mark.parametrize(
+    ("edit", "said"),
+    [
+        (lambda b: b["s0"][3].__setitem__(1, 5), "s0 response_token=3 the prefill does not name"),
+        (lambda b: b["s0"][0].__setitem__(1, None), "s0 response_token=0 the prefill does not na"),
+        (lambda b: b["s1"].pop(), "sample=s1 the prefill has 57 scores for 58 response tokens"),
+        (lambda b: b["s1"].append([-1, 7]), "sample=s1 the prefill has 59 scores for 58"),
+        (lambda b: b.pop("s0"), "PASS"),
+        (lambda b: b.update(s9=b.pop("s1")), None),
+        (lambda b: b.update(s1=[]), None),
+        (lambda b: b.update(s1=None), None),
+        (lambda b: b["s1"][8].append("text"), None),
+        (lambda b: b["s1"].__setitem__(8, -0.5), None),
+        (lambda b: b.update({"ann@corp": b.pop("s1")}), None),
+    ],
+)
+def test_a_wrong_prefill_is_shared_as_wrong_or_not_at_all(tmp_path, edit, said):
+    a, c, ids, prompts = scores(responses=2, tokens=60)
+    parity.save(trace(a, c, ids, prompts), tmp_path / "run")
+    b = {f"s{i}": [list(p) for p in zip(a[i], ids[i], strict=True)] for i in range(2)}
+    edit(b)
+    (tmp_path / "run/prefill.json").write_text(json.dumps(b))
+    if said is None:  # nobody can tell what this holds
+        with pytest.raises(ValueError, match=r"prefill.json: sample=\S+ cannot be compared"):
+            parity.share(tmp_path / "run", tmp_path / "shared")
+        assert not (tmp_path / "shared").exists()
+        return
+    parity.share(tmp_path / "run", tmp_path / "shared")
+    mine, theirs = (
+        str(parity.check(parity.load(home), gate=GATE, **rescored(home)))
+        for home in (tmp_path / "run", tmp_path / "shared")
+    )
+    assert mine == theirs and said in mine, mine
+    copied = json.loads((tmp_path / "shared/prefill.json").read_text())
+    assert {pair[1] for pairs in copied.values() for pair in pairs} <= {None, -1}
+
+
+def test_the_file_format_in_the_guide_is_complete(tmp_path):
+    guide = (Path(__file__).parents[1] / "docs/parity.md").read_text(encoding="utf-8")
+    shown = json.loads(guide.split("```json\n")[1].split("```")[0])
+    (tmp_path / "manifest.json").write_text(json.dumps(shown))
+    case = parity.load(tmp_path)
+    result = parity.check(case, gate=parity.Gate(0.15, 0.01, min_tokens=2, min_prompts=1))
+    assert result.ok and result.metrics["all tokens"].tokens == 2, result
+    parity.save(case, tmp_path / "again")
+    written = json.loads((tmp_path / "again/manifest.json").read_text())
+    assert written.keys() == shown.keys()
+    assert written["samples"] == shown["samples"] and written["context"] == shown["context"]
+    left_out = {name: None for name in written["evidence"].keys() - shown["evidence"].keys()}
+    assert written["evidence"] == shown["evidence"] | left_out
+    shown["samples"][0]["actor"] = [-0.11, "-inf"]
+    (tmp_path / "manifest.json").write_text(json.dumps(shown))
+    assert parity.check(parity.load(tmp_path)).next_probe == "fix_invalid_scores"
+
+
+def test_a_prefill_without_token_ids_counts_only_where_the_case_has_none():
+    a, c, ids, prompts = scores(responses=6, tokens=80)
+    worse = [[x - 0.6 if t % 3 else x for t, x in enumerate(row)] for row in c]
+    bare = {str(i): [(x, None) for x in row] for i, row in enumerate(a)}
+    shared = trace(a, worse, prompts=None)
+    result = parity.check(shared, gate=GATE, prefill=bare)
+    assert result.next_probe == "check_weights_then_compare_layers_and_routing", result
+    known = parity.check(trace(a, worse, ids, prompts), gate=GATE, prefill=bare)
+    assert "does not name the token sampled here" in reasons(known) and "A/B" not in known.metrics
+    named = {key: [*pairs[:-1], (pairs[-1][0], 7)] for key, pairs in bare.items()}
+    result = parity.check(shared, gate=GATE, prefill=named)
+    assert "token IDs were not kept" in reasons(result) and "A/B" not in result.metrics

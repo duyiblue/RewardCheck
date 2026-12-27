@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -26,8 +27,12 @@ def sglang_requests(trace: Trace, keys: Iterable[str] | None = None) -> dict[str
 
 
 def read_sglang(trace: Trace, outputs: Mapping[str, Any]) -> Prefill:
-    """B from SGLang's replies: the tail of input_token_logprobs, one pair per response token."""
+    """B from SGLang's replies: the tail of input_token_logprobs, one pair per response token.
+
+    Warns where a reply names no weights. B from other weights points at the wrong side.
+    """
     scores: Prefill = {}
+    silent = 0
     for key, reply in outputs.items():
         row, meta = trace.row(key), reply.get("meta_info") or {}
         listed = meta.get("input_token_logprobs")
@@ -36,6 +41,10 @@ def read_sglang(trace: Trace, outputs: Mapping[str, Any]) -> Prefill:
         sampled, serving = trace.evidence.rollout_revision, meta.get("weight_version")
         if sampled is not None and serving not in (None, "default", sampled):
             raise ValueError(f"the engine now serves weights {serving}, not {sampled}")
+        silent += serving in (None, "default")
         tail = listed[len(listed) - len(row.mask) :]
         scores[key] = [(None if x[0] is None else float(x[0]), int(x[1])) for x in tail]
+    if silent:
+        text = f"{silent} of the replies name no weight version, make sure the engine serves "
+        warnings.warn(f"{text}{trace.evidence.rollout_revision or 'the old weights'}", stacklevel=2)
     return scores
