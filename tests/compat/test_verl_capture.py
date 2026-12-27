@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from rewardcheck import parity
+from rewardcheck.parity.capture import OWN, effective
 
 pytestmark = pytest.mark.compat
 PATCH = Path(__file__).parents[2] / "patches" / "verl-capture.patch"
@@ -25,7 +26,8 @@ def upstream(tmp_path_factory):
     shutil.copy(source / SCRIPT, home / SCRIPT)
     subprocess.run(["git", "apply", str(PATCH)], cwd=home, check=True)
     tree = ast.parse((home / SCRIPT).read_text())
-    added = [n for n in tree.body if getattr(n, "name", "") in ("flat_options", "save_capture")]
+    names = ("flat_options", "plain", "save_capture")
+    added = [n for n in tree.body if getattr(n, "name", "") in names]
     used = {n.id for part in added for n in ast.walk(part) if isinstance(n, ast.Name)}
     imports = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
     wanted = [n for n in imports if used & {alias.asname or alias.name for alias in n.names}]
@@ -95,8 +97,11 @@ def test_the_capture_reads_back_as_the_batch_it_came_from(upstream, tmp_path):
     assert (evidence.rollout_revision, evidence.actor_revision) == ("0", "0")
     assert evidence.inputs_matched is True and evidence.raw_t1_unfiltered is True
     assert evidence.routes and evidence.routes == parity.from_verl(data).evidence.routes
+    assert evidence.routes.endswith(" layers=3/3")
     result = parity.check(case, gate=GATE)
     assert result.ok, result
+    save(data, config, 0, str(tmp_path / "again"))
+    assert evidence.run_id and parity.load(tmp_path / "again").evidence.run_id != evidence.run_id
     shared = (tmp_path / "manifest.json").read_text()
     assert '"context": [' not in shared and '"tokens"' not in shared
 
@@ -117,17 +122,83 @@ def test_what_the_capture_cannot_vouch_for_stays_open(upstream, tmp_path):
     assert open_ends["hole"].ok and parity.load(tmp_path / "hole").evidence.routes is None
 
 
+@pytest.mark.parametrize("side", ["rollout_log_probs", "old_log_probs"])
+def test_scores_that_are_no_numbers_are_saved_and_reported(upstream, tmp_path, side):
+    save, config, DataProto = upstream
+    data = batch(DataProto)
+    data.batch[side][3, 7] = float("-inf")
+    data.batch[side][5, 2] = float("nan")
+    save(data, config, 0, str(tmp_path))
+    result = parity.check(parity.load(tmp_path), gate=GATE)
+    assert (result.status, result.next_probe) == ("FAIL", "fix_invalid_scores"), result
+    assert result.first == {"s3": 7, "s5": 2}
+
+
+def test_experts_are_named_as_the_package_names_them(upstream, tmp_path):
+    save, config, DataProto = upstream
+    data = batch(DataProto)
+    whole = data.batch["routed_experts"]
+
+    def named(experts):
+        data.batch["routed_experts"] = experts
+        save(data, config, 0, str(tmp_path / "run"))
+        ours, theirs = parity.load(tmp_path / "run"), parity.from_verl(data)
+        assert ours.evidence.routes == theirs.evidence.routes
+        return ours.evidence.routes
+
+    assert named(whole) and named(whole * 0) is None
+    dense = whole.clone()
+    dense[:, :, 2] = 0
+    assert named(dense).endswith(" layers=2/3")
+    hole = whole.clone()
+    hole[2, 14, 1] = 0  # one layer is missing at one position
+    assert named(hole) is None
+    assert "layers" not in named(whole[..., :1])  # expert 0 looks like a hole there
+
+
 def test_the_plan_reads_the_options_verl_resolved(upstream, tmp_path):
+    from omegaconf import OmegaConf
+
     save, config, DataProto = upstream
     data = batch(DataProto)
     data.batch["old_log_probs"][:, 5:20:3] -= 1.5
     save(data, config, 0, str(tmp_path))
     case = parity.load(tmp_path)
+    nested = OmegaConf.to_container(config, resolve=True)
+    assert "algorithm.rollout_correction.bypass_mode=False" in case.context["options"]
+    parity.save(case, tmp_path / "again", options=nested)
+    assert parity.load(tmp_path / "again").context["options"] == case.context["options"]
     todo = parity.plan(case, parity.check(case, gate=GATE), allow=["r3"])
     assert todo.recipe == (
         "actor_rollout_ref.rollout.enable_rollout_routing_replay=True",
         "actor_rollout_ref.actor.megatron.router_replay.mode=R3",
     ), todo.notes
+
+
+@pytest.mark.parametrize("engine", ["megatron", "dp", "veomni"])
+def test_a_run_of_its_own_changes_no_option_that_scores(upstream, tmp_path, engine):
+    """verl copies the name and the length of a run into other settings of the config."""
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+
+    def options(*change):
+        folder = str(Path(os.environ["VERL_DIR"]) / "verl" / "trainer" / "config")
+        with initialize_config_dir(config_dir=folder, version_base=None):
+            overrides = [f"model_engine={engine}", "actor_rollout_ref.rollout.name=sglang"]
+            config = compose(config_name="ppo_trainer", overrides=[*overrides, *change])
+        nested = OmegaConf.to_container(config, resolve=True)
+        parity.save(parity.Trace(()), tmp_path, options=nested)
+        return effective(effective(parity.load(tmp_path).context["options"]), OWN)
+
+    own = (
+        "trainer.project_name=x", "trainer.experiment_name=x", "trainer.default_local_dir=/x",
+        "trainer.logger=[console]", "trainer.save_freq=7", "trainer.val_before_train=False",
+        "data.train_files=/x", "data.seed=9", "actor_rollout_ref.rollout.seed=9",
+        "trainer.total_epochs=9", "trainer.total_training_steps=9",
+        "trainer.resume_mode=resume_path", "trainer.resume_from_path=/x",
+    )  # fmt: skip
+    assert options(*own) == options()
+    assert options("actor_rollout_ref.rollout.temperature=0.7") != options()
 
 
 def test_a_temperature_both_sides_divide_by_is_declared(upstream, tmp_path):

@@ -1,14 +1,17 @@
 --- a/scripts/rollout_logprob_diff.py
 +++ b/scripts/rollout_logprob_diff.py
-@@ -50,6 +50,7 @@
+@@ -50,15 +50,18 @@
  """
  
  import argparse
 +import hashlib
  import json
++import math
  import os
  import sys
-@@ -58,7 +59,7 @@
++import uuid
+ 
+ import numpy as np
  import ray
  import torch
  from hydra import compose, initialize_config_dir
@@ -17,7 +20,7 @@
  
  import verl
  from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
-@@ -142,6 +143,11 @@
+@@ -142,6 +145,11 @@
      )
      parser.add_argument("--max-k3-kl", type=float, default=1e-2)
      parser.add_argument("--output-json", default=None, help="optional file path to write the metrics JSON")
@@ -29,30 +32,46 @@
      parser.add_argument("overrides", nargs="*", help="extra Hydra overrides, e.g. actor_rollout_ref.rollout.n=8")
      return parser.parse_args()
  
-@@ -286,7 +292,7 @@
+@@ -249,7 +257,9 @@
+     return config
+ 
+ 
+-def init_workers(config: DictConfig) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager]:
++def init_workers(
++    config: DictConfig, version: int | None = None
++) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager]:
+     """Hybrid actor/rollout workers + agent loop, without reward model."""
+     pool_id = "global_pool"
+     resource_pool_manager = ResourcePoolManager(
+@@ -286,7 +296,7 @@
          rollout=RolloutPoolHandle(llm_server_manager, LLMServerManager.HYBRID_POOL),
      )
      checkpoint_manager.sleep_replicas()
 -    checkpoint_manager.update_weights()
-+    checkpoint_manager.update_weights(global_steps=0)
++    checkpoint_manager.update_weights(global_steps=version)
      return agent_loop_manager, actor_rollout_wg, checkpoint_manager
  
  
-@@ -299,6 +305,89 @@
+@@ -299,6 +309,99 @@
      return DataProto.from_tensordict(tu.get_tensordict({"old_log_probs": log_probs.float()}))
  
  
-+def flat_options(node, prefix: str) -> list[str]:
++def flat_options(node, prefix: str = "") -> list[str]:
 +    if not isinstance(node, dict):
-+        return [f"{prefix}={node}"]
++        return [f"{prefix[1:]}={node}"]
 +    return [option for key, value in node.items() for option in flat_options(value, f"{prefix}.{key}")]
++
++
++def plain(scores: torch.Tensor) -> list[float | str]:
++    """JSON has no number for what a broken pass can return, so -inf and nan are written as text."""
++    return [x if math.isfinite(x) else str(x) for x in scores.float().tolist()]
 +
 +
 +def save_capture(result: DataProto, config: DictConfig, version: int, directory: str) -> None:
 +    """Write the paired scores of one round in the rewardcheck.parity/1 format.
 +
-+    manifest.json holds scores, positions, versions and options. The token IDs spell the text, they
-+    go to tokens.json, which should stay on this machine.
++    manifest.json holds scores, positions, versions and the whole config. The token IDs spell the
++    text and go to tokens.json. Both should stay on this machine.
 +    """
 +    batch, rollout, actor = result.batch, config.actor_rollout_ref.rollout, config.actor_rollout_ref.actor
 +    prompts, responses, seen = batch["prompts"], batch["responses"], batch["attention_mask"].bool()
@@ -61,7 +80,7 @@
 +    recorded = torch.cat([prompts, responses], dim=1)
 +    inputs_matched = all(torch.equal(x, row[kept]) for x, row, kept in zip(fed, recorded, seen, strict=True))
 +
-+    samples, tokens, experts = [], [], hashlib.sha256()
++    samples, tokens, experts, layers = [], [], hashlib.sha256(), set()
 +    complete = "routed_experts" in batch
 +    for i in range(len(result)):
 +        size = int(seen[i, prompts.size(1) :].sum())
@@ -73,16 +92,22 @@
 +                "prompt": len(context),
 +                "bucket": "",
 +                "mask": batch["response_mask"][i, :size].int().tolist(),
-+                "rollout": batch["rollout_log_probs"][i, :size].float().tolist(),
-+                "actor": batch["old_log_probs"][i, :size].float().tolist(),
++                "rollout": plain(batch["rollout_log_probs"][i, :size]),
++                "actor": plain(batch["old_log_probs"][i, :size]),
 +            }
 +        )
 +        tokens.append({"key": f"s{i}", "context": context, "tokens": responses[i, :size].tolist()})
 +        if complete:  # the last token was never fed back to the engine and has no experts
 +            used = batch["routed_experts"][i][seen[i]][:-1]
-+            complete = bool(used.flatten(1).any(dim=1).all())
++            filled = used.any(dim=-1)  # what was not recorded is zero
++            complete = bool(filled.any(dim=1).all())
++            if used.size(-1) > 1:  # a layer without experts stays empty, any other is filled throughout
++                layers.add(tuple(filled.any(dim=0).tolist()))
++                complete = complete and torch.equal(filled.any(dim=0), filled.all(dim=0)) and len(layers) == 1
 +            experts.update(used.numpy().tobytes())
 +
++    held = next(iter(layers), ())
++    routes = f"sha256:{experts.hexdigest()[:16]}" + (f" layers={sum(held)}/{len(held)}" if held else "")
 +    steps = [result.non_tensor_batch.get(name) for name in ("min_global_steps", "max_global_steps")]
 +    versions = {step for side in steps if side is not None for step in side}
 +    trained = actor.get(actor.strategy, {})
@@ -108,13 +133,12 @@
 +                    f"{actor.strategy} {' '.join(layout)}",
 +                ]
 +            ),
-+            "routes": f"sha256:{experts.hexdigest()[:16]}" if complete else None,
++            "routes": routes if complete else None,
++            "run_id": uuid.uuid4().hex,
 +        },
 +        "context": {
 +            "framework": "verl",
-+            "options": flat_options(
-+                OmegaConf.to_container(config.actor_rollout_ref, resolve=True), "actor_rollout_ref"
-+            ),
++            "options": flat_options(OmegaConf.to_container(config, resolve=True)),
 +        },
 +        "problems": [],
 +        "samples": samples,
@@ -128,16 +152,25 @@
  def main() -> int:
      args = parse_args()
      if args.refit_rounds < 1:
-@@ -333,7 +422,7 @@
+@@ -318,7 +421,7 @@
+             }
+         }
+     )
+-    agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config)
++    agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config, 0 if args.capture_dir else None)
+ 
+     raw_prompts = [[{"role": "user", "content": q}] for q in QUESTIONS]
+     batch = DataProto(
+@@ -333,7 +436,7 @@
      refit_runs = []
      for round_index in range(args.refit_rounds):
          if round_index:
 -            checkpoint_manager.update_weights()
-+            checkpoint_manager.update_weights(global_steps=round_index)
++            checkpoint_manager.update_weights(global_steps=round_index if args.capture_dir else None)
          result = agent_loop_manager.generate_sequences(prompts=batch)
          checkpoint_manager.sleep_replicas()
          result.meta_info.pop("timing", None)
-@@ -341,6 +430,9 @@
+@@ -341,6 +444,9 @@
          result.meta_info["temperature"] = config.actor_rollout_ref.rollout.temperature
          result.meta_info["global_token_num"] = torch.sum(result.batch["attention_mask"], dim=-1).tolist()
          result = result.union(compute_old_log_prob(actor_rollout_wg, result))
