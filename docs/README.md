@@ -1,6 +1,6 @@
 # Test a trainer before the first update
 
-[Array quickstart](../README.md#quickstart) · [Framework mappings](frameworks.md) · [How it works](how-it-works.md) · [Validation](validation/README.md) · [CPU timings](benchmarks/README.md)
+[Array quickstart](../README.md#quickstart) · [Framework mappings](frameworks.md) · [Engine and trainer parity](parity.md) · [How it works](how-it-works.md) · [Validation](validation/README.md) · [CPU timings](benchmarks/README.md)
 
 Start with the trainer you use. Each example introduces a bug, checks where it appears and verifies the fix on two inputs. **A passing pytest run prints a deliberate FAIL.** Remove `-s` to hide the reports.
 
@@ -86,6 +86,22 @@ Change `==` to `!=` to see the preference fail. RewardCheck feeds your fixed ans
 - Pass multiple functions as `reward=[quality, style]` with `reward_weights=[1.0, 0.2]`. Supply extra data as `columns={"answer": ["4"]}` with one entry per prompt.
 - Choose `scale_rewards="none"`, `"group"` or `"batch"`. The adapter uses GRPO with `sum_then_normalize` and `beta=0`.
 - Set `monitor_only=format_metric` to check a logging metric. The grader runs twice. It must give the same scores for the same texts for RewardCheck to isolate the metric's effect.
+
+## verl and slime
+
+[Capture a batch](parity.md#capture-a-batch) · [Sample cases](../examples/parity)
+
+For trainers that sample with a separate inference engine, compare the engine's log probability of each token with the trainer's. The sample below needs no trainer and no GPU.
+
+```bash
+rewardcheck parity check examples/parity/swapped-experts --baseline examples/parity/limits.json
+```
+
+Look for the last line. The next step is to check the weights on both sides. Here two experts were loaded in each other's place.
+
+```text
+  next: check_weights_then_compare_layers_and_routing
+```
 
 ## Read a report
 

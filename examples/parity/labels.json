@@ -1,0 +1,22 @@
+{
+ "healthy": {
+  "status": "PASS",
+  "side": null,
+  "change": "none"
+ },
+ "stale-prefix-cache": {
+  "status": "FAIL",
+  "side": "engine",
+  "change": "s4 to s7 start from prompt states cached before the last weight update"
+ },
+ "swapped-experts": {
+  "status": "FAIL",
+  "side": "trainer",
+  "change": "experts 0 and 1 of layer 1 were loaded in each other's place"
+ },
+ "top-p": {
+  "status": "FAIL",
+  "side": "engine",
+  "change": "tokens were drawn and scored with top-p 0.95, the trainer scores the full vocabulary"
+ }
+}

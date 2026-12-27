@@ -1,6 +1,6 @@
 # Validation
 
-[Run the tests](../../CONTRIBUTING.md) · [Framework coverage](../frameworks.md) · [CPU timings](../benchmarks/README.md) · [Raw results](expansion.json)
+[Run the tests](../../CONTRIBUTING.md) · [Framework coverage](../frameworks.md) · [Engine and trainer parity](parity.md) · [CPU timings](../benchmarks/README.md) · [Raw results](expansion.json)
 
 The checks below use known faults. A useful result identifies the affected sample or step and passes once the fault is repaired. Cases with too little evidence should return `UNKNOWN`.
 
@@ -22,6 +22,10 @@ The upstream checks exercise specific components. [PureJaxRL](../../tests/compat
 Across 28 additional SB3 rollouts on the V100, RewardCheck located all nine late reward changes at the planted coordinates. The optimizer guard stopped a run where the observer deliberately missed its callback. The array checks read CUDA tensors and compare values on the host. TRL ran on CPU. Distributed execution remains untested.
 
 In a separate precision stress test, 480 healthy NeMo RL batches produced 295 `PASS` and 185 `UNKNOWN` results on macOS. Large shared score offsets were deliberately overrepresented. These counts illustrate a numerical limit and cannot estimate how often a production job will see `UNKNOWN`.
+
+## Engine and trainer parity
+
+The [parity check](../parity.md) has [its own page](parity.md). It covers upstream code from before and after [70 real fixes](parity-bugs.md), a live vLLM engine, injected faults and simulated batches, all on CPU. The snapshot above predates this check.
 
 ## Internal blind run
 

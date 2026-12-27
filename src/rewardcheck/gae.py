@@ -178,6 +178,8 @@ def check_batch(
 
 def _plain(x: Any) -> Any:
     """Tensors, arrays and their scalars become plain nested lists and numbers."""
+    if getattr(x, "is_nested", False):  # rows of different length without padding
+        return [row.tolist() for row in x.unbind()]
     if hasattr(x, "tolist"):
         return x.tolist()
     return [_plain(item) for item in x] if isinstance(x, (list, tuple)) else x

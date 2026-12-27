@@ -30,7 +30,7 @@ Use the same environment to run the full base checks.
 .venv/bin/python scripts/verify.py base
 ```
 
-This runs Ruff, strict mypy and the base tests. It also checks the 2,200-line limit for
+This runs Ruff, strict mypy and the base tests. It also checks the 5,500-line limit for
 Python code in `src/rewardcheck`. Use only the standard library for numerical checks and report
 types. Keep optional framework imports in the adapters.
 
@@ -88,6 +88,9 @@ dependency versions. The first run needs uv, Git and network access.
 Use `all` to run the entire matrix. A skipped test fails its environment. On Linux arm64,
 rl_games and Sample Factory also need gcc, g++ and libGL.
 
+The parity adapters run against upstream code in `verl`, `verl_capture` and `slime`. The second
+one applies [the capture patch](patches/verl-capture.patch) to the verl commit it was written for.
+
 To add a framework, pin its version in the script and exercise its own training code in
 [tests/compat](tests/compat). See the [skrl example](tests/compat/test_skrl.py). Document the
 array mapping in the [framework guide](docs/frameworks.md). For SB3 or TRL releases,
@@ -111,6 +114,34 @@ uv pip install --python "$py" --no-deps -e .
 The [CUDA tests](tests/compat/test_cuda.py) verify on-device policy values for PPO, A2C
 and RecurrentPPO and exercise the GAE and GRPO array checks with CUDA tensors. The TRL
 trainer runs on CPU.
+
+## Repeat the parity experiments
+
+These results are on the [validation page](docs/validation/parity.md). They need no GPU and run
+separately from CI. The first three commands use the TRL environment from above. The last one uses
+the environment that `scripts/compat.py verl` creates.
+
+```bash
+out=.compat/parity
+.venv-trl/bin/python -m experiments.parity train "$out"             # About 10 minutes
+.venv-trl/bin/python -m experiments.parity measure "$out" --jobs 4  # About 2 minutes
+.venv-trl/bin/python -m experiments.parity_stress "$out/stress.json"
+.compat/venv-verl/bin/python -m experiments.alerts "$out"
+```
+
+The live engine needs the CPU build of vLLM and glibc 2.39 or newer. All six parts take about 25
+minutes and at most 6 GB of memory.
+
+```bash
+echo "torch==2.14.0" > .compat/override.txt
+uv venv --python 3.11 .venv-vllm
+uv pip install --python .venv-vllm/bin/python --override .compat/override.txt \
+  "https://github.com/vllm-project/vllm/releases/download/v0.36.0/vllm-0.36.0%2Bcpu-cp311-abi3-manylinux_2_39_x86_64.whl"
+uv pip install --python .venv-vllm/bin/python --no-deps -e .
+.venv-vllm/bin/python -m experiments.parity_vllm "$out"
+```
+
+To run the code behind a real bug, follow the [reproduction guide](experiments/parity_bugs).
 
 ## Open a pull request
 

@@ -14,7 +14,7 @@
 
 # A General-Purpose RL Training Checker
 
-**RewardCheck** finds silent bugs in reinforcement learning before the first optimizer step. Give it a batch from a robot simulator, a multi-agent game, or an LLM trainer. It pinpoints the step or sample where the trainer's returns or advantages disagree with the recorded rewards.
+**RewardCheck** finds silent bugs in reinforcement learning before the first optimizer step. Give it a batch from a robot simulator, a multi-agent game, or an LLM trainer. It pinpoints the step or sample where the trainer's returns or advantages disagree with the recorded rewards. If a separate inference engine writes the rollouts, it also finds the token where [engine and trainer disagree about the policy](#engine-and-trainer-parity).
 
 - **Environment-agnostic.** Check a saved rollout without replaying the environment.
 - **Framework-agnostic.** Pass Python lists, NumPy arrays, JAX arrays, or PyTorch tensors.
@@ -66,6 +66,27 @@ Return `None` from the metric wherever the grader abstains. [Run the example](do
 
 </details>
 
+## Engine and trainer parity
+
+An LLM trainer assumes that its tokens were sampled from the policy it is about to update. A weight update that never arrived, scores shifted by one token or a forgotten top-p breaks that, and no error is raised. `rewardcheck parity` compares the engine's log probability of every sampled token with the trainer's.
+
+In this [sample](examples/parity), the engine used top-p 0.95 and nobody recorded it. The gaps between the two scores are as small as in a healthy run.
+
+```bash
+git clone https://github.com/tomtommyyuan/RewardCheck.git && cd RewardCheck
+rewardcheck parity check examples/parity/top-p --baseline examples/parity/limits.json
+```
+
+```text
+FAIL [arrays, A engine vs C trainer, responses=8, tokens=768, weights=7, limits p99 0.161164 and 0.26% beyond x2 (4 healthy runs, 9216 tokens)]
+  FAIL parity_mean expected=1 observed=0.971635 delta=-0.0283654 mean ratio of the sampled tokens: the trainer gives 2.8% to tokens the engine could not pick, as with top-p, top-k, min-p or a banned token
+  next: recapture_raw_scores_at_temperature_1
+```
+
+The report ends with **the next measurement to take**. It returns UNKNOWN when the evidence cannot support a verdict, for example when nobody recorded which weights each side held. [Capture a batch from verl, slime or your own trainer](docs/parity.md#capture-a-batch).
+
+The check was tested on upstream code from before and after [70 real fixes](docs/validation/parity-bugs.md) in verl, vLLM, SGLang, TRL and six other projects. With equal weights declared, all 71 sound captures pass and 61 of 62 faulty ones fail. The last one stays undecided. [Read how it was tested](docs/validation/parity.md), including the blind runs, a live vLLM engine and what it misses.
+
 ## Use your own trainer
 
 The [framework guide](docs/frameworks.md) maps training buffers to arguments for CleanRL, PureJaxRL, MAPPO, Tianshou, verl, OpenRLHF, NeMo RL, and more.
@@ -76,14 +97,15 @@ The [framework guide](docs/frameworks.md) maps training buffers to arguments for
 | Grouped samples | [`grpo.check_arrays`](docs/frameworks.md#advantages-from-a-group-baseline) | GRPO and RLOO baselines, scaling, and token masks |
 | A Stable-Baselines3 model factory | [`sb3.check_gae`](docs/README.md#stable-baselines3) | Raw advantages after your rollout callbacks run |
 | A TRL reward function | [`trl.check_grpo`](docs/README.md#trl) | Scores for fixed answers against the advantages entering the GRPO loss |
+| Tokens from an inference engine | [`parity.check`](docs/parity.md) | The engine's log probabilities against the trainer's, token by token |
 
 ### What a pass means
 
 Only **PASS** makes `report.ok` true. [Read a report](docs/README.md#read-a-report) to distinguish a failed check from missing evidence or an execution error.
 
-A pass covers the batch and estimator you checked. Current checks cover generalized advantage estimation (GAE), λ-returns, and group baselines. [V-trace and off-policy targets](docs/frameworks.md#not-covered), gradients, and policy quality are outside that scope.
+A pass covers the batch and estimator you checked. Current checks cover generalized advantage estimation (GAE), λ-returns, group baselines, and the log probabilities of sampled tokens. [V-trace and off-policy targets](docs/frameworks.md#not-covered), gradients, and policy quality are outside that scope.
 
-[How it works](docs/how-it-works.md) · [57 CPU configurations and CUDA checks](docs/validation/README.md) · [CPU timings](docs/benchmarks/README.md) · [CI](https://github.com/tomtommyyuan/RewardCheck/actions/workflows/checks.yml)
+[How it works](docs/how-it-works.md) · [57 CPU configurations and CUDA checks](docs/validation/README.md) · [93 log probability bugs](docs/validation/parity-bugs.md) · [CPU timings](docs/benchmarks/README.md) · [CI](https://github.com/tomtommyyuan/RewardCheck/actions/workflows/checks.yml)
 
 ## Contributing
 

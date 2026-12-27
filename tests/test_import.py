@@ -9,7 +9,8 @@ def test_base_import_needs_no_trainer(tmp_path):
             "-I",
             "-c",
             (
-                "import sys, rewardcheck, rewardcheck.sb3, rewardcheck.trl; "
+                "import sys, rewardcheck, rewardcheck.cli, rewardcheck.parity, rewardcheck.sb3; "
+                "import rewardcheck.trl; "
                 "assert not {'torch','trl','transformers','stable_baselines3'} & sys.modules.keys()"
             ),
         ],

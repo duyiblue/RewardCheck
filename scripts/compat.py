@@ -25,6 +25,8 @@ from rewardcheck._runner import TESTED as TRL_TESTED
 from rewardcheck.sb3 import TESTED as SB3_TESTED
 
 TORCH = "torch==2.16.0"
+RAY = ["ray==2.61.0", "numpy==2.4.6"]
+VERL = ["tensordict==0.15.7", "hydra-core==1.3.8", "transformers==5.27.1", "einops==0.8.2"]
 # checkout: (repository, commit, environment variable that tells the tests where it is)
 Source = tuple[str, str, str]
 CLEANRL: Source = (
@@ -73,6 +75,17 @@ AGENTS: list[Source] = [
         "AREAL_DIR",
     ),
 ]
+# The patch in patches/ applies to this commit, releases do not contain the script it extends.
+VERL_MAIN: Source = (
+    "https://github.com/verl-project/verl",
+    "8cbf2fe24c5eaf359170a88ca4c6ef715411b9d3",
+    "VERL_DIR",
+)
+SLIME: Source = (
+    "https://github.com/THUDM/slime",
+    "7acc88139631af1678dddb2abf7430c29135d26e",
+    "SLIME_DIR",
+)
 ZOO = [
     *("rl_zoo3==2.9.2", "sb3-contrib==2.9.2", "gymnasium[atari,box2d,mujoco]==1.4.0"),
     *("opencv-python-headless==5.1.0.95", "minigrid==3.3.0", "pybullet==3.2.7"),
@@ -172,6 +185,8 @@ LANES: dict[str, Lane] = {
     ),
     # language models and agents
     "verl": upstream("verl", "verl==0.10.0", TORCH),
+    "verl_capture": upstream("verl_capture", TORCH, *RAY, *VERL, sources=(VERL_MAIN,)),
+    "slime": upstream("slime", TORCH, *RAY, "httpx==0.29.0", "omegaconf==2.4.0", sources=(SLIME,)),
     "nemo_rl": upstream("nemo_rl", TORCH, "numpy==2.4.6", sources=(NEMO_RL,)),
     "openrlhf": upstream("openrlhf", TORCH, "numpy==2.4.6", sources=tuple(OPENRLHF)),
     "agents": upstream("agents", TORCH, "numpy==2.4.6", sources=tuple(AGENTS)),

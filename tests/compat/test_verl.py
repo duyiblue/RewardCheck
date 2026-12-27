@@ -1,8 +1,10 @@
-"""verl's own advantage estimators, called as plain functions on CPU."""
+"""verl's own advantage estimators, debug metrics and rollout correction, called on CPU."""
+
+from dataclasses import replace
 
 import pytest
 
-from rewardcheck import gae, grpo
+from rewardcheck import gae, grpo, parity
 
 pytestmark = pytest.mark.compat
 GROUPS, SIZE, WIDTH = 6, 5, 7
@@ -113,3 +115,128 @@ def test_values_from_an_autocast_critic_and_results_cast_to_half_precision():
     assert gae.check_arrays(returns=returns, **common).ok
     cast = gae.check_arrays(returns=returns.to(torch.bfloat16), **common)
     assert cast.status == "UNKNOWN" and "returns are bfloat16, too coarse" in str(cast), cast
+
+
+def rollout(seed=5, rows=24, width=64):
+    """Scores of a DataProto batch: tokens drawn from the engine's own distribution."""
+    import torch
+    from verl import DataProto
+
+    gen = torch.Generator().manual_seed(seed)
+    logits = torch.randn(rows, width, 50, generator=gen) * 2.5
+    engine = logits.log_softmax(-1)
+    trainer = (logits + 0.02 * torch.randn(logits.shape, generator=gen)).log_softmax(-1)
+    ids = torch.multinomial(engine.exp().view(-1, 50), 1, generator=gen).view(rows, width, 1)
+    lengths = torch.randint(width // 2, width + 1, (rows,), generator=gen)
+    mask = (torch.arange(width)[None, :] < lengths[:, None]).long()
+    prompts = torch.randint(1, 50, (rows, 8), generator=gen)
+    tensors = {
+        "prompts": prompts,
+        "responses": ids[..., 0],
+        "attention_mask": torch.cat([torch.ones_like(prompts), mask], -1),
+        "response_mask": mask,
+        "rollout_log_probs": engine.gather(-1, ids)[..., 0] * mask,
+        "old_log_probs": trainer.gather(-1, ids)[..., 0] * mask,
+    }
+    return DataProto.from_dict(tensors=tensors)
+
+
+EVIDENCE = parity.Evidence("3", "3", "frozen_recompute", True, True)
+GATE = parity.Gate(max_p99=0.15, max_tail_rate=0.01)
+
+
+def test_logprob_capture_agrees_with_the_debug_metrics():
+    import torch
+    from verl.utils.debug.metrics import calculate_debug_metrics
+
+    batch = rollout()
+    result = parity.check(parity.from_verl(batch, evidence=EVIDENCE), gate=GATE)
+    assert result.ok, result
+    theirs = calculate_debug_metrics(batch)
+    whole = result.metrics["all tokens"]
+    assert whole.tokens == int(batch.batch["response_mask"].sum())
+    assert whole.largest == pytest.approx(theirs["training/rollout_logprobs_diff_max"], rel=1e-4)
+
+    # The engine stores the best token's score for every fifth first token.
+    batch.batch["rollout_log_probs"][::5, 0] = -0.01
+    late = batch.batch["old_log_probs"][::5, 0]
+    expected = [i for i, x in zip(range(0, len(batch), 5), late, strict=True) if x < -0.8]
+    broken = parity.check(parity.from_verl(batch, evidence=EVIDENCE), gate=GATE)
+    assert broken.status == "FAIL" and set(broken.first.values()) == {0}, broken
+    assert sorted(map(int, broken.first)) == expected
+
+    # Bypass mode hands the engine's scores to the loss. Its metrics are perfect and say nothing.
+    batch.batch["old_log_probs"] = batch.batch["rollout_log_probs"].clone()
+    assert calculate_debug_metrics(batch)["training/rollout_logprobs_mismatch_count"] == 0
+    copy = replace(EVIDENCE, source="bypass_copy")
+    assert parity.check(parity.from_verl(batch, evidence=copy), gate=GATE).status == "UNKNOWN"
+    unaware = parity.check(parity.from_verl(batch, evidence=EVIDENCE), gate=GATE)
+    assert unaware.status == "UNKNOWN" and "bit" in str(unaware), unaware
+    assert torch.equal(batch.batch["old_log_probs"], batch.batch["rollout_log_probs"])
+
+
+@pytest.mark.parametrize(
+    "config, rule",
+    [
+        ({"rollout_is": "token", "rollout_is_threshold": 1.02}, {"cap": 1.02}),
+        ({"rollout_is": "token", "rollout_is_threshold": "0.97_1.05"}, {"cap": (0.97, 1.05)}),
+        # verl bounds rollout / trainer here, so the kept trainer / rollout range is its inverse
+        (
+            {
+                "rollout_is": "token",
+                "rollout_is_threshold": 2.0,
+                "rollout_rs": "token_k1",
+                "rollout_rs_threshold": "0.95_1.04",
+            },
+            {"cap": 2.0, "keep": (1 / 1.04, 1 / 0.95)},
+        ),
+        (
+            {"rollout_is": None, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.95_1.04"},
+            {"keep": (1 / 1.04, 1 / 0.95)},
+        ),
+    ],
+)
+def test_rollout_correction(config, rule):
+    from verl.trainer.config.algorithm import RolloutCorrectionConfig
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+
+    batch = rollout(6)
+    before = batch.batch["response_mask"].clone()
+    batch, _ = compute_rollout_correction_and_add_to_batch(batch, RolloutCorrectionConfig(**config))
+    weights, mask = batch.batch.get("rollout_is_weights", None), batch.batch["response_mask"]
+    late = parity.from_verl(batch, evidence=EVIDENCE)
+    if weights is not None:
+        assert late.problems, "the mask was rewritten"
+    else:  # a job that only rejects leaves nothing but the holes in its mask
+        said = parity.check(late, gate=GATE)
+        assert said.ok and "and the verdict holds with them" in said.note, said
+    case = parity.from_verl(batch, evidence=EVIDENCE, mask=before)
+    report = parity.check_correction(case, weights=weights, mask=mask, **rule)
+    assert report.ok, report
+
+    assert mask[4, 7], "pick a token that survives rejection"
+    if weights is None:
+        mask[4, 7] = 0
+    else:
+        weights[4, 7] = weights[4, 7] + 0.5
+    edited = parity.check_correction(case, weights=weights, mask=mask, **rule)
+    assert [f.position for f in edited.findings] == ["sample=4 response_token=7"], edited
+
+
+def test_a_fault_that_the_rejection_hides_does_not_pass():
+    """verl drops the tokens that disagree and writes the mask back, so what is left looks sound."""
+    import torch
+    from verl.trainer.config.algorithm import RolloutCorrectionConfig
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+
+    batch = rollout(7)
+    wrong = torch.rand(batch.batch["old_log_probs"].shape, generator=torch.Generator()) < 0.2
+    batch.batch["old_log_probs"] -= 1.5 * wrong * batch.batch["response_mask"]
+    assert parity.check(parity.from_verl(batch, evidence=EVIDENCE), gate=GATE).status == "FAIL"
+    rule = RolloutCorrectionConfig(
+        rollout_is=None, rollout_rs="token_k1", rollout_rs_threshold="0.9_1.1"
+    )
+    batch, _ = compute_rollout_correction_and_add_to_batch(batch, rule)
+    after = parity.check(parity.from_verl(batch, evidence=EVIDENCE), gate=GATE)
+    assert after.metrics["all tokens"].largest < 0.11
+    assert after.status == "UNKNOWN" and "pass the mask from before it" in str(after), after

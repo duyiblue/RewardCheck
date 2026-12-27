@@ -12,7 +12,7 @@ import importlib.metadata as md
 import importlib.util as util
 import sys
 from pathlib import Path
-import rewardcheck, rewardcheck.sb3, rewardcheck.trl
+import rewardcheck, rewardcheck.cli, rewardcheck.parity, rewardcheck.sb3, rewardcheck.trl
 assert Path(rewardcheck.__file__).is_relative_to(sys.prefix)
 assert all('extra ==' in req for req in md.requires('rewardcheck') or ())
 for name in ('torch', 'stable_baselines3', 'trl', 'transformers'):
@@ -42,8 +42,8 @@ def check(file):
     assert headers.get_all("License-File") == ["LICENSE"]
     assert headers["Description-Content-Type"] == "text/markdown"
     assert headers.get_payload().strip() == readme.decode("utf-8").strip()
-    expected = {p.name for p in Path("src/rewardcheck").glob("*.py")}
-    assert {Path(p).name for p in paths if p.endswith(".py")} == expected
+    expected = {p.relative_to("src").as_posix() for p in Path("src/rewardcheck").rglob("*.py")}
+    assert {p.removeprefix("src/") for p in paths if p.endswith(".py")} == expected
     for path in paths:
         if path.startswith(("rewardcheck/", "src/rewardcheck/")):
             assert path.endswith(".py")
@@ -58,6 +58,8 @@ def check(file):
             ["uv", "pip", "install", "--python", python, file.resolve()], check=True, cwd=root
         )
         subprocess.run([python, "-I", "-c", SMOKE], check=True, cwd=root)
+        command = [Path(root, "env/bin/rewardcheck"), "parity", "check", "--help"]
+        subprocess.run(command, check=True, cwd=root, stdout=subprocess.DEVNULL)
     print("Verified", file)
 
 

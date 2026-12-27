@@ -5,12 +5,15 @@ build-backend = "hatchling.build"
 [project]
 name = "rewardcheck"
 version = "0.1.0.dev0"
-description = "Check rewards and advantages before the first optimizer step in RL training."
+description = "Check rewards, advantages and rollout log probabilities in RL training."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
+
+[project.scripts]
+rewardcheck = "rewardcheck.cli:main"
 
 [project.urls]
 Repository = "https://github.com/tomtommyyuan/RewardCheck"
@@ -56,7 +59,7 @@ sb3 = ["stable-baselines3>=2.0.0"]
 trl = ["trl>=1.6.0"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src/rewardcheck/*.py", "/pyproject.toml"]
+include = ["/src/rewardcheck/**/*.py", "/pyproject.toml"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rewardcheck"]

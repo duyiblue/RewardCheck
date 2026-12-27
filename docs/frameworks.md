@@ -1,11 +1,12 @@
 # Use RewardCheck with your trainer
 
-[Quickstart](../README.md#quickstart) · [Trainer examples](README.md) · [How the checks work](how-it-works.md) · [Validation](validation/README.md) · [Run the upstream tests](../CONTRIBUTING.md#check-against-upstream-code)
+[Quickstart](../README.md#quickstart) · [Trainer examples](README.md) · [Engine and trainer parity](parity.md) · [How the checks work](how-it-works.md) · [Validation](validation/README.md) · [Run the upstream tests](../CONTRIBUTING.md#check-against-upstream-code)
 
 Choose the check by how your trainer computes advantages. A single trainer can use both.
 
 - [GAE and λ-returns](#advantages-from-a-value-function) use rewards and a value estimate at each step.
 - [Group baselines](#advantages-from-a-group-baseline) compare each sample's score with the scores of its peers.
+- [Log probabilities](#log-probabilities-from-engine-and-trainer) compare an inference engine with the trainer that learns from its tokens.
 - [Read a finding](#reading-the-result) or [check the limits](#not-covered) before changing your training loop.
 
 Capture a batch before the trainer standardizes, rescales or overwrites advantages. Both checks run in plain Python and accept lists, NumPy and JAX arrays, and Torch tensors on CPU, MPS or CUDA. Host comparison can synchronize the device and uses memory proportional to batch size.
@@ -128,6 +129,16 @@ Match the trainer's `eps` and use `ddof=1` (default) for sample or `ddof=0` for 
 | ART | `scale="group", eps=0, ddof=0`. Use `scale="none"` without `normalize_advantages`. | [compute_advantages](../tests/compat/test_agents.py) |
 | Tinker cookbook | `scale="none", eps=0` | [Cookbook function](../tests/compat/test_agents.py) |
 | AReaL `reward_norm` | For group mean and standard deviation, use `scale="group", eps=cfg.eps` and set `ddof=0` if `std_unbiased` is off. For group mean and batch deviation use `scale="pooled"`. Without scaling use `scale="none", eps=0`, adding `baseline="leave_one_out"` for a leave-one-out mean. | [Normalization](../tests/compat/test_agents.py) |
+
+## Log probabilities from engine and trainer
+
+Capture both scores of the old policy before rollout correction. [The parity guide](parity.md) explains the evidence each capture needs.
+
+| Trainer | Capture | Upstream test |
+|---|---|---|
+| verl | [`parity.from_verl`](parity.md#verl) reads `rollout_log_probs` and `old_log_probs` from a `DataProto`, a nested `TensorDict` or a dictionary. | [Release 0.10.0](../tests/compat/test_verl.py), [main and the capture patch](../tests/compat/test_verl_capture.py) |
+| slime | [`parity.from_slime`](parity.md#slime) pairs the two files of `--dump-details`. | [Conversion, split and dump code](../tests/compat/test_slime.py) |
+| Another trainer | [`parity.from_arrays`](parity.md#another-trainer) takes one row of scores per response. | [Array tests](../tests/test_parity_adapters.py) |
 
 ## Reading the result
 
