@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import NoReturn
 
 from . import parity
+from .parity.recipe import KINDS
 from .parity.storage import rescored
+from .parity.trials import clear
 from .report import debugging
 
 EXIT = {"PASS": 0, "FAIL": 1, "UNKNOWN": 2, "ERROR": 3}
@@ -45,6 +47,21 @@ def _parser() -> argparse.ArgumentParser:
     healthy.add_argument("runs", type=Path, nargs="+")
     healthy.add_argument("--margin", type=float, default=1.5)
     healthy.add_argument("--output", type=Path, default=Path("healthy.json"))
+
+    todo = add("plan", "list the measurements worth paying for, 0 means the worklist was written")
+    todo.add_argument("run", type=Path)
+    todo.add_argument("--baseline", type=Path, help="default: the limits in report.json")
+    todo.add_argument("--allow", default=",".join(KINDS), help="comma separated, default: all")
+    todo.add_argument("--min-throughput", type=float, default=0.95, help="share to keep")
+    todo.add_argument("--max-peak-gib", type=float, help="memory limit, required to certify")
+    todo.add_argument("--output", type=Path, default=Path("plan.json"))
+
+    judge = add("verify", "judge the runs a plan asked for and export the decision")
+    judge.add_argument("plan", type=Path)
+    judge.add_argument("--runner", choices=["local"], help="local reads runs you carried out")
+    judge.add_argument("--gpu-minutes", type=float, default=0.0, help="budget, default: 0")
+    judge.add_argument("--trials", type=Path, help="default: trials next to the case")
+    judge.add_argument("--output", type=Path, default=Path("artifacts"))
     return top
 
 
@@ -77,9 +94,40 @@ def _baseline(args: argparse.Namespace) -> int:
     return EXIT["PASS"]
 
 
+def _plan(args: argparse.Namespace) -> int:
+    report = _home(args.run) / "report.json"
+    if args.baseline:
+        gate = parity.Gate.load(args.baseline)
+    elif report.exists() and (stored := json.loads(report.read_text(encoding="utf-8"))["gate"]):
+        gate = parity.Gate(**stored)
+    else:
+        raise ValueError("no limits, run check with --baseline first or pass --baseline here")
+    case = parity.load(args.run)
+    result = parity.check(case, gate=gate, **rescored(_home(args.run)))
+    todo = parity.plan(
+        case, result, allow=args.allow.split(","),
+        min_throughput=args.min_throughput, max_peak_gib=args.max_peak_gib,
+    )  # fmt: skip
+    todo.save(args.output, args.run)
+    print(todo)
+    return EXIT["PASS" if todo.steps or result.ok else "UNKNOWN"]
+
+
+def _verify(args: argparse.Namespace) -> int:
+    clear(args.output)
+    todo = parity.Plan.load(args.plan)
+    case = Path(json.loads(args.plan.read_text(encoding="utf-8"))["case"])
+    trials = args.trials or _home(case) / "trials"
+    runner = parity.LocalRunner(trials) if args.runner else None
+    decision = parity.verify(todo, runner=runner, budget_gpu_minutes=args.gpu_minutes)
+    decision.export(args.output)
+    print(decision)
+    return EXIT[decision.status]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    actions = {"check": _check, "baseline": _baseline}
+    actions = {"check": _check, "baseline": _baseline, "plan": _plan, "verify": _verify}
     try:
         return actions[args.action](args)
     except Exception as error:

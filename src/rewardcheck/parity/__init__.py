@@ -11,24 +11,40 @@ is reported where it starts, and a score whose origin was not recorded never pas
 
 from .capture import Evidence, Row, Trace, from_arrays, from_slime, from_verl, route_id
 from .compare import Gate, Result, Stats, calibrate, check
+from .correction import check_correction
+from .layers import read_layers
 from .prefill import read_sglang, sglang_requests
+from .recipe import Plan, Runner, Step, plan
 from .storage import load, save
+from .trials import Decision, LocalRunner, Validation, evaluate_r3, verify, verify_r3
 
 __all__ = [
+    "Decision",
     "Evidence",
     "Gate",
+    "LocalRunner",
+    "Plan",
     "Result",
     "Row",
+    "Runner",
     "Stats",
+    "Step",
     "Trace",
+    "Validation",
     "calibrate",
     "check",
+    "check_correction",
+    "evaluate_r3",
     "from_arrays",
     "from_slime",
     "from_verl",
     "load",
+    "plan",
+    "read_layers",
     "read_sglang",
     "route_id",
     "save",
     "sglang_requests",
+    "verify",
+    "verify_r3",
 ]
