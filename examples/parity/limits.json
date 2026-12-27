@@ -1,0 +1,10 @@
+{
+ "max_p99": 0.1611642837524414,
+ "max_tail_rate": 0.0026064311594202897,
+ "ratio": 2.0,
+ "min_tokens": 256,
+ "min_prompts": 1,
+ "max_gap": 2.59786319732666,
+ "environment": "cpu, transformers, engine bf16 with a cache, trainer bf16 without",
+ "source": "4 healthy runs, 9216 tokens"
+}
