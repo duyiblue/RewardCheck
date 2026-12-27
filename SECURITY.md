@@ -13,4 +13,5 @@ For ordinary numerical discrepancies, use the [bug report form](https://github.c
 - Prefer the [array checks](docs/frameworks.md) if you only need to inspect stored values. Use data from a trusted source.
 - The trainer adapters run your Python code, including model factories, environment wrappers, callbacks and reward functions. They can access files, credentials and the network with your process's permissions. Use a dedicated process with only the access the test needs.
 - Use disposable simulations and model instances. Avoid live training jobs, shared environments and physical devices. The [stop guards](docs/how-it-works.md#stopping-and-interpretation) check optimizer behavior. They cannot undo side effects from user code.
+- [Parity captures](docs/parity.md#share-a-case) of real jobs contain token IDs, which spell the text. Keep `tokens.json` private and share `manifest.json` only. RewardCheck reads these files as JSON, never unpickles one and starts no process. Load slime's dumps with `weights_only=True`.
 - Review reports before sharing them. `REWARDCHECK_DEBUG=1` lets the original exception propagate, which can expose local paths or input data.

@@ -1,6 +1,6 @@
 # How RewardCheck checks a training signal
 
-[Quickstart](../README.md#quickstart) · [Trainer examples](README.md) · [Find your trainer](frameworks.md) · [Validation](validation/README.md) · [Run the upstream tests](../CONTRIBUTING.md#check-against-upstream-code)
+[Quickstart](../README.md#quickstart) · [Trainer examples](README.md) · [Find your trainer](frameworks.md) · [Engine and trainer parity](parity.md) · [Validation](validation/README.md) · [Run the upstream tests](../CONTRIBUTING.md#check-against-upstream-code)
 
 RewardCheck compares stored advantages with an independent calculation from the trainer's inputs. It needs neither the best action in a simulation nor the correct answer to a prompt.
 
@@ -9,6 +9,7 @@ RewardCheck compares stored advantages with an independent calculation from the 
 | [SB3 rollout](#ppo-and-a2c) | Rewards, values, episode flags and raw advantages | After your rollout-end callbacks |
 | [TRL replay](#grpo) | Grader scores and independently decoded loss inputs | First entry to `compute_loss` |
 | [Stored arrays](#stored-arrays) | A snapshot and your declared estimator settings | The batch you provide |
+| [Log probability parity](#log-probability-parity) | Two scores per sampled token and where each came from | The tokens you captured |
 
 ## PPO and A2C
 
@@ -52,6 +53,25 @@ Both array checks run without starting a trainer. A mask has different effects i
 
 - [GAE](frameworks.md#advantages-from-a-value-function) skips padding when looking for the next step. At a timeout, the bootstrap can come from the observation before reset. The rounding allowance is capped at `0.001 * max(1, largest absolute reward)` over relevant steps. With `truncation="zero"`, the target at the limit is zero, only the absolute tolerance applies, and that reward cannot raise the cap elsewhere.
 - [Group baselines](frameworks.md#advantages-from-a-group-baseline) include every scored row in the statistics. Only visible tokens provide evidence about advantages. At least one group must show a resolvable difference between visible samples to pass. With leave-one-out scaling, each sample uses the spread of the other scores and keeps the raw difference when they are identical.
+
+## Log probability parity
+
+The [parity check](parity.md) compares A, the score the engine recorded while sampling, with C, the trainer's score of the same token. For every sampled token `d = C - A`. The importance ratio is `exp(d)`.
+
+**Comparability comes before error.** The [capture](../src/rewardcheck/parity/capture.py) must show that both sides read the same tokens, held the same weights and scored them the same way, and that C was computed and not copied. Anything else is `UNKNOWN`, whatever the numbers say.
+
+The [comparison](../src/rewardcheck/parity/compare.py) then applies four rules in this order.
+
+1. **Limits on the batch.** The 99th percentile of the absolute gap, the share of tokens beyond a factor and, if set, the largest gap.
+2. **Places where an average hides a defect.** First and last tokens, short and long prefixes, declared buckets and the densest stretch in each response. Each is compared with the rest of the batch. It fails only if chance would produce it less than once in 10,000 reports.
+3. **The mean ratio.** The expected value of `exp(d)` over tokens sampled from the engine's scores is the sum of the trainer's probabilities. Over the full vocabulary that is one, for any weights that have not learned from these tokens. Below one, the engine could not pick some tokens, as with top-p. Above one, the recorded scores are not the ones the tokens were drawn from. This finds a filter that moves every score by a few hundredths.
+4. **Copies.** Two implementations do not agree to the last bit by accident. Unless the stack promises that, a response with identical scores on both sides is `UNKNOWN`.
+
+One search runs beside them. If the trainer's scores of a response fit its neighboring tokens or another response, the report fails even without recorded weights. It computes how often wrong and sound scores would fit that well by accident, given all scores of the batch, and speaks only below one in 10,000.
+
+After a failure, [triage](../src/rewardcheck/parity/triage.py) looks at the failing tokens only. It first asks whether either side repeats its own numbers. Then B decides: near A means the gap opens between engine and trainer, near C means it opens inside the engine. Where A and C agree, a supplied B is held to the same limits. Known patterns such as a temperature or a placeholder value are named as leads. They choose the next measurement and never the verdict.
+
+A pass covers the sampled tokens of one batch. It is no estimate of the divergence over the vocabulary, and B equal to A does not prove the trainer wrong. An engine that missed a weight update also agrees with itself.
 
 ## Stopping and interpretation
 
