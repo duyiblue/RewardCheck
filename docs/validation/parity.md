@@ -17,12 +17,12 @@ These are results of the current code. It was improved after each blind run belo
 
 Three agents searched the history of ten projects for fixes to log probability bugs. They read each diff and wrote a script that runs the upstream code from the commit before the fix and from the fix. That gave [71 cases for 70 fixes](parity-bugs.md). Another 23 fixes were read but not run. The agents were told not to look at this repository, and they labeled every capture before anything was judged. Of the 142 captures, 71 are sound, 62 are faulty and 9 hold too little evidence for a verdict.
 
-The check and its limits, p99 0.15 and 5% of tokens beyond a factor of two, were frozen and hashed first. The verdicts were stored before the labels were opened. After each group the code was improved, so only the first look at a group counts as blind.
+The check and its limits, p99 0.15 and 5% of tokens beyond a factor of two, were frozen and hashed first. The verdicts were stored before the labels were opened. After each group the code was improved, so only the first look at a group counts as blind. The scripts run one or a few prompts, so one prompt and four tokens are enough for a verdict here. The defaults ask for 8 and 256.
 
 | Group | Captures | Blind | Blind, equal weights declared | Current code, equal weights declared |
 |---|---:|---|---|---|
 | TRL, NeMo RL, AReaL, OpenRLHF, Megatron-LM | 48 | 31 as labeled, 16 undecided, 1 other | weights were recorded | 48 as labeled |
-| verl, slime, Miles | 50 | 11 as labeled, 39 undecided | 48 as labeled, 1 undecided, **1 fault passed** | 49 as labeled, **1 fault passed** |
+| verl, slime, Miles | 50 | 11 as labeled, 39 undecided | 48 as labeled, 1 undecided, **1 fault passed** | 49 as labeled, 1 undecided |
 | SGLang, vLLM | 44 | 15 as labeled, 28 undecided, 1 other | 41 as labeled, 1 other, **2 faults passed** | 43 as labeled, 1 other |
 
 *Undecided* means UNKNOWN where the label asks for a verdict. *Other* means FAIL where the label says UNKNOWN. That happened when one side held fillers or a single score for a whole response, and both answers are defensible. **No sound capture failed in any of these runs.**
@@ -32,9 +32,11 @@ What the blind runs taught:
 - **Most jobs do not record which weights scored a token.** That kept 66 captures of the last two groups undecided. The report gives the numbers and withholds the verdict. Declaring equal weights settles them. This second pass was planned in advance for the engines, but for verl, slime and Miles only after their labels were open.
 - **The first version refused a temperature that both sides share.** That left 16 captures undecided. `transform` now declares it.
 - **An engine's prefill can be wrong while A and C agree.** Two engine faults passed because B was not read in that case. B now has to agree as well.
-- **One fault still passes.** [slime #245](https://github.com/THUDM/slime/pull/245) rounded scores by up to 0.022, which is less than two sound engines differ by.
+- **Rounding is smaller than the noise.** [slime #245](https://github.com/THUDM/slime/pull/245) stored the engine's scores in half precision, off by up to 0.022. Two sound engines differ by more. The first version passed it. Now it stays undecided, because the engine's scores are the trainer's with fewer digits, and a copy looks the same. In a run with noise it would pass with the remark that every score is a bfloat16 number.
 
 In 53 failing captures the report names a first token out of limits. It is the first wrong token in 20, a later wrong one in 30 and a sound one in 3.
+
+**The same check confirms the repair.** Of the 62 cases that fail before the upstream fix, 61 pass after it. The last one is labeled undecidable. Since [its fix](https://github.com/inclusionAI/AReaL/pull/1569) the record shows that a response spans two weight versions.
 
 ### Next to verl's own metrics
 
@@ -56,7 +58,7 @@ vLLM 0.36.0 ran from its CPU build with its own scheduler, prefix cache, sampler
 |---|---:|---|
 | New prompts | 8 of 8 | 0.09 to 0.14 |
 | Prompts from the prefix cache, two responses per prompt, prefill in chunks of 32 tokens | 6 of 6 | 0.08 to 0.12 |
-| Preemption, 27 times, and n-gram speculation, 981 draft tokens accepted | 4 of 4 | 0.08 to 0.13 |
+| Preemption, 28 times, and n-gram speculation, 981 draft tokens accepted | 4 of 4 | 0.08 to 0.13 |
 | Weights updated in the running engine, prefix cache cleared, with [one fix added](#an-update-that-silently-broke-the-engine) for the mixture-of-experts model | 4 of 4 | 0.03 to 0.13 |
 | A new LoRA adapter under the old name | 4 of 4 | 0.03 |
 
@@ -75,6 +77,12 @@ vLLM 0.36.0 ran from its CPU build with its own scheduler, prefix cache, sampler
 Each fault was made in the computation of one side, no score was edited. An update is one optimizer step. A second small model with a tied output head served the LoRA and output head cases.
 
 **The four missed runs lie within the noise of sound ones.** Whether a stale cache shows depends on how far the policy moved. The two adapters disagreed by a p99 of 1.0 and 1.4 in the runs that failed and 0.12 in the runs that passed. Only the weak pair was tried at first. The strong pair was added when it showed nothing.
+
+### Raw scores hide how the tokens were drawn
+
+vLLM can report raw scores while a temperature or a filter draws the tokens. The policy on record is then not the one that sampled, and yet both columns agree. The check passed all 10 runs of this kind, with p99 0.06 to 0.10.
+
+An engine reports one kind of score. So a second engine sampled with the same seeds, drew the same tokens and reported the scores after temperature and filters. [With both kinds](../parity.md#another-trainer) all 10 runs fail, and the two runs that drew from the raw scores still pass.
 
 ### An update that silently broke the engine
 
@@ -109,7 +117,7 @@ A Qwen3 mixture-of-experts model with 5M parameters learned the source code of P
 
 **Top-p leaves every gap as small as in a sound run.** Only the mean ratio exposes it. The trainer gives some probability to tokens the engine could not have picked.
 
-Two more runs drew at temperature 0.7 and recorded raw scores. They pass with p99 0.06, because both columns agree. The guide lists this as [not covered](../parity.md#not-covered).
+Two more runs drew at temperature 0.7 and recorded raw scores. They pass with p99 0.06, because both columns agree. Once the scores [after temperature](../parity.md#another-trainer) are recorded as well, both runs fail and all 24 sound ones still pass.
 
 verl's metrics got the same rule for their limits, 1.5 times the worst of the same four sound runs.
 
@@ -119,6 +127,19 @@ verl's metrics got the same rule for their limits, 1.5 times the worst of the sa
 | `rollout_probs_diff_mean`, the best single metric without a false alarm | 39 | 0 |
 | `rollout_probs_diff_max` | 24 | 1 |
 | Any of the ten | 42 | 5 |
+
+### Where the report points
+
+A failure is easier to fix when the report says where to look. A next step fits when it leads to the side and the part that was changed.
+
+| What was wrong, here and in the live engine | Runs that fail | Fitting next step from A and C alone | After B was added |
+|---|---:|---:|---:|
+| Sampling options nobody recorded | 24 | 24 | 24 |
+| Two rows swapped | 4 | 4 | 4 |
+| Weights or computation of one side | 38 | asks for B | 38 |
+| Cached prompt states from other weights | 6 | asks for B | 5 |
+
+Where A and C are not enough, the report asks for B. That costs one prefill of the responses that fail. No training step was repeated and no option was changed to get there. verl's metrics describe the batch as a whole. They name no response, token or side.
 
 ### Routing replay
 
@@ -130,7 +151,7 @@ The engine's experts were replayed in the trainer, both offline and with the liv
 
 ## Numerical stress
 
-The scores are simulated, with noise and rare bursts. Batches hold between one response and 128. The limits are p99 0.25 and 2%, set by hand.
+The scores are simulated, with noise and rare bursts. Batches hold between one response and 128. The limits are p99 0.25 and 2%, set by hand, and one prompt is enough for a pass.
 
 | Sound batches | Passed |
 |---|---:|

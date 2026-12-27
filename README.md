@@ -85,7 +85,7 @@ FAIL [arrays, A engine vs C trainer, responses=8, tokens=768, weights=7, limits 
 
 The report ends with **the next measurement to take**. It returns UNKNOWN when the evidence cannot support a verdict, for example when nobody recorded which weights each side held. [Capture a batch from verl, slime or your own trainer](docs/parity.md#capture-a-batch).
 
-The check was tested on upstream code from before and after [70 real fixes](docs/validation/parity-bugs.md) in verl, vLLM, SGLang, TRL and six other projects. With equal weights declared, 61 of 62 faulty captures fail and all 71 sound ones pass. [Read how it was tested](docs/validation/parity.md), including the blind runs, a live vLLM engine and what it misses.
+The check was tested on upstream code from before and after [70 real fixes](docs/validation/parity-bugs.md) in verl, vLLM, SGLang, TRL and six other projects. With equal weights declared, all 71 sound captures pass and 61 of 62 faulty ones fail. The last one stays undecided. [Read how it was tested](docs/validation/parity.md), including the blind runs, a live vLLM engine and what it misses.
 
 ## Use your own trainer
 

@@ -30,7 +30,7 @@ Use the same environment to run the full base checks.
 .venv/bin/python scripts/verify.py base
 ```
 
-This runs Ruff, strict mypy and the base tests. It also checks the 4,800-line limit for
+This runs Ruff, strict mypy and the base tests. It also checks the 5,500-line limit for
 Python code in `src/rewardcheck`. Use only the standard library for numerical checks and report
 types. Keep optional framework imports in the adapters.
 
@@ -129,8 +129,8 @@ out=.compat/parity
 .compat/venv-verl/bin/python -m experiments.alerts "$out"
 ```
 
-The live engine needs the CPU build of vLLM and glibc 2.39 or newer. All five parts take about 20
-minutes and 4 GB of memory.
+The live engine needs the CPU build of vLLM and glibc 2.39 or newer. All six parts take about 25
+minutes and at most 6 GB of memory.
 
 ```bash
 echo "torch==2.14.0" > .compat/override.txt

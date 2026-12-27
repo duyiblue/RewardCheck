@@ -184,6 +184,7 @@ def sample(model: Any, texts: list, seed: int, rule: Rule = raw, cached: Any = N
     gen = torch.Generator().manual_seed(seed)
     ids: list[list[int]] = []
     scores: list[list[float]] = []
+    odds: list[list[float]] = []
     routes: list[torch.Tensor] = []
     for start in range(0, len(texts), BATCH):
         part = texts[start : start + BATCH]
@@ -199,17 +200,19 @@ def sample(model: Any, texts: list, seed: int, rule: Rule = raw, cached: Any = N
                 input_ids=x[:, :-1], attention_mask=seen[:, :-1], position_ids=at[:, :-1],
                 cache=memory,
             )  # fmt: skip
-            token, at, drawn, stored = x[:, -1:], at[:, -1:], [], []
+            token, at, drawn, stored, used = x[:, -1:], at[:, -1:], [], [], []
             for _ in range(LENGTH):
                 out = model(input_ids=token, attention_mask=seen, position_ids=at, cache=memory)
                 draw, store = rule(out.logits[:, -1])
                 token = torch.multinomial(draw.exp(), 1, generator=gen)
                 drawn.append(token)
                 stored.append(store.gather(-1, token))
+                used.append(draw.gather(-1, token))
                 seen = torch.cat([seen, torch.ones_like(token)], -1)
                 at = at + 1
         ids += torch.cat(drawn, -1).tolist()
         scores += torch.cat(stored, -1).tolist()
+        odds += torch.cat(used, -1).tolist()
         log = before if after is None else [a + b for a, b in zip(before, after, strict=True)]
         for i, p in enumerate(part):
             layers = []
@@ -219,7 +222,7 @@ def sample(model: Any, texts: list, seed: int, rule: Rule = raw, cached: Any = N
                     torch.cat([prompt, *(s.view(len(part), 1, -1)[i] for s in layer[1:])])
                 )
             routes.append(torch.stack(layers, 1))  # [positions, layers, experts per token]
-    return ids, scores, routes
+    return ids, scores, odds, routes
 
 
 @contextlib.contextmanager
@@ -373,11 +376,12 @@ def run(out: Path, name: str, seed: int) -> dict[str, Any]:
     for model, change in ((engine, case.engine), (trainer, case.trainer)):
         if change is not None:
             change(model)
-    ids, a, routes = sample(engine, texts, seed, case.rule, cached)
+    ids, a, odds, routes = sample(engine, texts, seed, case.rule, cached)
     c = rescore(trainer, texts, ids, **case.how)
     if case.rows:
         c[3], c[7] = c[7], c[3]
     found = {"prompts": texts, "responses": ids, "a": a, "b": rescore(engine, texts, ids), "c": c}
+    found["odds"] = odds
     if name == "healthy" or case.side == "trainer" and not case.rows:
         found["replayed"] = rescore(trainer, texts, ids, routes, **case.how)
         found["again"] = rescore(trainer, texts, ids, **case.how)
@@ -388,7 +392,7 @@ def run(out: Path, name: str, seed: int) -> dict[str, Any]:
 # --- judging -------------------------------------------------------------------------------------
 
 
-def trace(got: dict[str, Any], side: str = "c", recipe: str = "plain") -> parity.Trace:
+def trace(got: dict[str, Any], side: str = "c", recipe: str = "plain", **more) -> parity.Trace:
     name = f"seed {got['seed']}"
     evidence = parity.Evidence(
         "7", "7", "frozen_recompute", raw_t1_unfiltered=True, environment=got["where"],
@@ -397,7 +401,7 @@ def trace(got: dict[str, Any], side: str = "c", recipe: str = "plain") -> parity
     )  # fmt: skip
     return parity.from_arrays(
         rollout=got["a"], actor=got[side], responses=got["responses"], prompts=got["prompts"],
-        evidence=evidence,
+        evidence=evidence, **more,
     )  # fmt: skip
 
 
@@ -406,10 +410,13 @@ def judge(got: dict[str, Any], gate: parity.Gate) -> dict[str, Any]:
     prefill = {str(i): list(zip(b, r, strict=True)) for i, (b, r) in enumerate(paired)}
     plain = parity.check(trace(got), gate=gate)
     result = parity.check(trace(got), gate=gate, prefill=prefill)
+    both = parity.check(trace(got, processed=got.get("odds")), gate=gate, prefill=prefill)
     whole = result.metrics["all tokens"]
     return {
         "case": got["case"], "seed": got["seed"], "side": got["side"],
-        "status": result.status, "without_prefill": plain.status, "next": result.next_probe,
+        "status": result.status, "next": result.next_probe,
+        "without_prefill": plain.status, "next_without_prefill": plain.next_probe,
+        **({"with_processed": both.status} if "odds" in got else {}),
         "p99": whole.p99, "largest": whole.largest, "tail": whole.tail_rate,
         "responses": len(result.first), "checks": sorted({f.check for f in result.findings}),
         "note": result.note,

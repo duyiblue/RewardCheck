@@ -24,7 +24,8 @@ import numpy as np
 
 from rewardcheck import parity
 
-GATE = parity.Gate(max_p99=0.25, max_tail_rate=0.02, min_tokens=64)
+# Batches of one and four responses are judged on purpose, so one prompt is enough here.
+GATE = parity.Gate(max_p99=0.25, max_tail_rate=0.02, min_tokens=64, min_prompts=1)
 SHAPES = [(1, 300), (4, 100), (8, 600), (32, 200), (64, 120), (128, 40)]  # responses, tokens
 USUAL = SHAPES[3]
 WIDTH = 24

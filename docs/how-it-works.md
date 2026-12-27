@@ -56,16 +56,18 @@ Both array checks run without starting a trainer. A mask has different effects i
 
 ## Log probability parity
 
-The [parity check](parity.md) compares A, the score the engine recorded while sampling, with C, the trainer's score of the same token. For every sampled token `d = C - A`. The importance ratio is `exp(d)`.
+The [parity check](parity.md) compares A, the score the engine recorded while sampling, with C, the trainer's score of the same token. For every sampled token `d = C - A`. The importance ratio is `exp(d)`, the old policy over the policy that sampled. It is not the ratio inside PPO's loss, which divides the current policy by the old one.
 
-**Comparability comes before error.** The [capture](../src/rewardcheck/parity/capture.py) must show that both sides read the same tokens, held the same weights and scored them the same way, and that C was computed and not copied. Anything else is `UNKNOWN`, whatever the numbers say.
+**Comparability comes before error.** The [capture](../src/rewardcheck/parity/capture.py) must show that both sides read the same tokens, held the same weights and scored them the same way, and that C was computed and not copied. Anything else is `UNKNOWN`, whatever the numbers say. If the engine reports both the raw score and the one it drew the token with, the two have to agree.
 
 The [comparison](../src/rewardcheck/parity/compare.py) then applies four rules in this order.
 
 1. **Limits on the batch.** The 99th percentile of the absolute gap, the share of tokens beyond a factor and, if set, the largest gap.
 2. **Places where an average hides a defect.** First and last tokens, short and long prefixes, declared buckets and the densest stretch in each response. Each is compared with the rest of the batch. It fails only if chance would produce it less than once in 10,000 reports.
 3. **The mean ratio.** The expected value of `exp(d)` over tokens sampled from the engine's scores is the sum of the trainer's probabilities. Over the full vocabulary that is one, for any weights that have not learned from these tokens. Below one, the engine could not pick some tokens, as with top-p. Above one, the recorded scores are not the ones the tokens were drawn from. This finds a filter that moves every score by a few hundredths.
-4. **Copies.** Two implementations do not agree to the last bit by accident. Unless the stack promises that, a response with identical scores on both sides is `UNKNOWN`.
+4. **Copies.** Two implementations do not agree to the last bit by accident. Unless the stack promises that, a response with identical scores on both sides is `UNKNOWN`. The same holds when all scores of one side are those of the other with fewer digits, in half precision or cut to a few decimals. Scores that merely come close do not count as one. In three of the 71 sound captures from [real projects](validation/parity-bugs.md) at least 89% of the uncertain tokens agree to a millionth.
+
+**A pass has to survive two more questions.** Does it rest on enough different prompts? The tokens of one response are not independent samples, and neither are the turns of one conversation. And does it still hold with the tokens the mask leaves out? Rollout correction hides exactly the tokens that disagree, so a mask saved after it makes a faulty batch look sound.
 
 One search runs beside them. If the trainer's scores of a response fit its neighboring tokens or another response, the report fails even without recorded weights. It computes how often wrong and sound scores would fit that well by accident, given all scores of the batch, and speaks only below one in 10,000.
 

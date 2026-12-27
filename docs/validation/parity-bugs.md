@@ -136,7 +136,7 @@ Rounding and invalid numbers.
 | [SGLang #45855](https://github.com/sgl-project/sglang/pull/45855) | 2026-10 | With a shared fp32 logits buffer the bf16 LM head wrote fp32 output, so decode skipped a rounding step that prefill scoring applies. | not run: needs a CUDA kernel with fp32 output. The effect is about one bf16 rounding step, which is inside normal noise. |
 | [Miles #1190](https://github.com/radixark/miles/pull/1190) | 2026-05 | The trainer divides its logits by rollout_temperature. For greedy rollouts that is 0, which makes every trainer logprob NaN. | `f20` FAIL → PASS |
 | [Miles #811](https://github.com/radixark/miles/pull/811) | 2026-04 | Megatron's Float16Module casts buffers to bfloat16. expert_bias has to stay fp32, but the weight export could read it while it was rounded. | not run: needs the Megatron-Bridge export, and whether routing changes depends on near ties. |
-| [slime #245](https://github.com/THUDM/slime/pull/245) | 2025-09 | process_rollout_data turned the server's logprobs into bfloat16 tensors, which keep 8 significant bits, before the trainer used them. | `f02` PASS → PASS (missed, the rounding stays below 0.022) |
+| [slime #245](https://github.com/THUDM/slime/pull/245) | 2025-09 | process_rollout_data turned the server's logprobs into bfloat16 tensors, which keep 8 significant bits, before the trainer used them. | `f02` UNKNOWN → PASS (the engine's scores are the trainer's in bfloat16) |
 | [OpenRLHF #634](https://github.com/OpenRLHF/OpenRLHF/pull/634) | 2024-12 | The trainer took log_softmax of bf16 logits, which rounds every logprob to 8 significant bits. | `t21` PASS → PASS (harmless, as expected) |
 
 ## Comparisons that prove nothing

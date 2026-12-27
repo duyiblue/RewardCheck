@@ -122,9 +122,8 @@ class Engine:
         self.change = change
         self.llm = LLM(
             model=str(model), skip_tokenizer_init=True, dtype="bfloat16", max_model_len=1024,
-            block_size=32, enforce_eager=True, logprobs_mode="processed_logprobs",
-            disable_log_stats=False,
-            **{"max_num_seqs": 16, **options},
+            block_size=32, enforce_eager=True, disable_log_stats=False,
+            **{"max_num_seqs": 16, "logprobs_mode": "processed_logprobs", **options},
         )  # fmt: skip
         self.llm.llm_engine.set_weight_version("7")
 
@@ -283,6 +282,22 @@ def sweep(out: Path) -> Iterator[dict[str, Any]]:
                 yield scored(clean, newer, f"engine one update behind, lr {lr:g}", "trainer")
 
 
+def odds(out: Path) -> Iterator[dict[str, Any]]:
+    """Raw scores of tokens that a temperature or a filter drew, and those they were drawn with.
+
+    An engine reports one of the two, so a second engine samples with the same seeds.
+    """
+    same, found = load(out), []
+    wanted = [("healthy", {}, seed) for seed in (*HEALTHY, *SEEDS)]
+    wanted += [(f"{name}, raw", how, seed) for name, how in SAMPLING.items() for seed in SEEDS]
+    for mode in ("raw_logprobs", "processed_logprobs"):
+        with Engine(out, logprobs_mode=mode) as engine:
+            found.append([engine.sample(prompts(seed), seed, **how) for _, how, seed in wanted])
+    for (name, *_), raw, drawn in zip(wanted, *found, strict=True):
+        assert raw["responses"] == drawn["responses"], "the two engines drew other tokens"
+        yield {**scored(raw, same, name, "none"), "odds": drawn["a"]}
+
+
 def features(out: Path) -> Iterator[dict[str, Any]]:
     """Parts of the engine that should not change a score."""
     same = load(out)
@@ -382,7 +397,7 @@ def adapters(out: Path) -> Iterator[dict[str, Any]]:
 
 # --- judging -------------------------------------------------------------------------------------
 
-PARTS = {p.__name__: p for p in (sweep, features, updates, tied, adapters)}
+PARTS = {p.__name__: p for p in (sweep, odds, features, updates, tied, adapters)}
 
 
 def measure(part: str, out: Path) -> dict[str, Any]:

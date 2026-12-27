@@ -15,4 +15,4 @@ rewardcheck parity check examples/parity/healthy --baseline examples/parity/limi
 | `swapped-experts` | Two experts were loaded in each other's place in the trainer | FAIL | `check_weights_then_compare_layers_and_routing` |
 | `top-p` | The engine sampled with top-p 0.95, the trainer scores the full vocabulary | FAIL | `recapture_raw_scores_at_temperature_1` |
 
-`manifest.json` holds the scores and `prefill.json` the engine's second pass. `tokens.json` spells the text, here source code from Python's standard library and what the model made of it. **Keep that file private for your own jobs.**
+`manifest.json` holds the scores and `prefill.json` the engine's second pass. `tokens.json` and `prefill.json` hold token IDs, which spell the text. Here that is source code from Python's standard library and what the model made of it. **For your own jobs, pass on a copy made by [`rewardcheck parity share`](../../docs/parity.md#share-a-case).**
