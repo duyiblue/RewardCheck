@@ -1,28 +1,12 @@
 --- a/scripts/rollout_logprob_diff.py
 +++ b/scripts/rollout_logprob_diff.py
-@@ -50,15 +50,18 @@
- """
- 
+@@ -52,3 +52,5 @@ Examples (8 GPUs):
  import argparse
 +import hashlib
  import json
 +import math
  import os
- import sys
-+import uuid
- 
- import numpy as np
- import ray
- import torch
- from hydra import compose, initialize_config_dir
--from omegaconf import DictConfig
-+from omegaconf import DictConfig, OmegaConf
- 
- import verl
- from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
-@@ -142,6 +145,11 @@
-     )
-     parser.add_argument("--max-k3-kl", type=float, default=1e-2)
+@@ -144,2 +146,7 @@ def parse_args() -> argparse.Namespace:
      parser.add_argument("--output-json", default=None, help="optional file path to write the metrics JSON")
 +    parser.add_argument(
 +        "--capture-dir",
@@ -30,32 +14,39 @@
 +        help="optional directory for the per-token scores of both sides, one subdirectory per refit round",
 +    )
      parser.add_argument("overrides", nargs="*", help="extra Hydra overrides, e.g. actor_rollout_ref.rollout.n=8")
-     return parser.parse_args()
- 
-@@ -249,7 +257,9 @@
-     return config
- 
- 
+@@ -251,3 +258,5 @@ def build_config(args: argparse.Namespace) -> DictConfig:
+
 -def init_workers(config: DictConfig) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager]:
 +def init_workers(
 +    config: DictConfig, version: int | None = None
 +) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager]:
      """Hybrid actor/rollout workers + agent loop, without reward model."""
-     pool_id = "global_pool"
-     resource_pool_manager = ResourcePoolManager(
-@@ -286,7 +296,7 @@
-         rollout=RolloutPoolHandle(llm_server_manager, LLMServerManager.HYBRID_POOL),
-     )
+@@ -288,3 +297,3 @@ def init_workers(config: DictConfig) -> tuple[AgentLoopManager, RayWorkerGroup,
      checkpoint_manager.sleep_replicas()
 -    checkpoint_manager.update_weights()
 +    checkpoint_manager.update_weights(global_steps=version)
      return agent_loop_manager, actor_rollout_wg, checkpoint_manager
- 
- 
-@@ -299,6 +309,99 @@
-     return DataProto.from_tensordict(tu.get_tensordict({"old_log_probs": log_probs.float()}))
- 
- 
+@@ -321,2 +330,2 @@
+-    agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config)
++    agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config, 0 if args.capture_dir else None)
+
+@@ -332,2 +341,3 @@ def main() -> int:
+
++    run_id = os.urandom(16).hex() if args.capture_dir else None
+     refit_runs = []
+@@ -335,3 +345,3 @@ def main() -> int:
+         if round_index:
+-            checkpoint_manager.update_weights()
++            checkpoint_manager.update_weights(global_steps=round_index if args.capture_dir else None)
+         result = agent_loop_manager.generate_sequences(prompts=batch)
+@@ -343,2 +353,5 @@ def main() -> int:
+         result = result.union(compute_old_log_prob(actor_rollout_wg, result))
++        if args.capture_dir:
++            path = os.path.join(os.path.expanduser(args.capture_dir), f"round{round_index}")
++            save_capture(result, config, round_index, path, run_id=run_id)
+
+@@ -376,2 +389,145 @@ def main() -> int:
+
 +def flat_options(node, prefix: str = "") -> list[str]:
 +    if not isinstance(node, dict):
 +        return [f"{prefix[1:]}={node}"]
@@ -67,12 +58,18 @@
 +    return [x if math.isfinite(x) else str(x) for x in scores.float().tolist()]
 +
 +
-+def save_capture(result: DataProto, config: DictConfig, version: int, directory: str) -> None:
++def save_capture(
++    result: DataProto, config: DictConfig, version: int, directory: str, run_id: str | None = None
++) -> None:
 +    """Write the paired scores of one round in the rewardcheck.parity/1 format.
 +
 +    manifest.json holds scores, positions, versions and the whole config. The token IDs spell the
 +    text and go to tokens.json. Both should stay on this machine.
 +    """
++    from importlib.metadata import PackageNotFoundError, version as package_version
++
++    from omegaconf import OmegaConf
++
 +    batch, rollout, actor = result.batch, config.actor_rollout_ref.rollout, config.actor_rollout_ref.actor
 +    prompts, responses, seen = batch["prompts"], batch["responses"], batch["attention_mask"].bool()
 +    # What the actor's forward pass reads, against what the agent loop got back from the engine.
@@ -80,10 +77,16 @@
 +    recorded = torch.cat([prompts, responses], dim=1)
 +    inputs_matched = all(torch.equal(x, row[kept]) for x, row, kept in zip(fed, recorded, seen, strict=True))
 +
++    if inputs_matched and result.non_tensor_batch.get("multi_modal_inputs") is not None:
++        inputs_matched = None  # token IDs cannot establish image or audio equality
 +    samples, tokens, experts, layers = [], [], hashlib.sha256(), set()
 +    complete = "routed_experts" in batch
 +    for i in range(len(result)):
-+        size = int(seen[i, prompts.size(1) :].sum())
++        visible = seen[i, prompts.size(1) :]
++        size = int(visible.sum())
++        mask = batch["response_mask"][i]
++        if not visible[:size].all() or not ((mask == 0) | (mask == 1)).all() or mask[size:].any():
++            raise ValueError(f"sample {i} has inconsistent response padding or mask")
 +        context = prompts[i][seen[i, : prompts.size(1)]].tolist()
 +        samples.append(
 +            {
@@ -91,7 +94,7 @@
 +                "prefix": f"p{i // rollout.n}",
 +                "prompt": len(context),
 +                "bucket": "",
-+                "mask": batch["response_mask"][i, :size].int().tolist(),
++                "mask": mask[:size].int().tolist(),
 +                "rollout": plain(batch["rollout_log_probs"][i, :size]),
 +                "actor": plain(batch["old_log_probs"][i, :size]),
 +            }
@@ -108,37 +111,75 @@
 +
 +    held = next(iter(layers), ())
 +    routes = f"sha256:{experts.hexdigest()[:16]}" + (f" layers={sum(held)}/{len(held)}" if held else "")
-+    steps = [result.non_tensor_batch.get(name) for name in ("min_global_steps", "max_global_steps")]
-+    versions = {step for side in steps if side is not None for step in side}
-+    trained = actor.get(actor.strategy, {})
-+    layout = [f"{name}={trained[name]}" for name in sorted(trained) if name.endswith("parallel_size")]
-+    unfiltered = rollout.top_p == 1 and rollout.top_k in (-1, 0) and rollout.get("repetition_penalty", 1.0) == 1
++    bounds = [result.non_tensor_batch.get(name) for name in ("min_global_steps", "max_global_steps")]
++    revision = None
++    if all(np.shape(side) == (len(result),) for side in bounds):
++        stamps = [side[i] for side in bounds for i, row in enumerate(samples) if any(row["mask"])]
++        if stamps and all(
++            isinstance(step, (int, float, np.integer, np.floating)) and not isinstance(step, bool)
++            and math.isfinite(step) and step == int(step) and step >= 0 for step in stamps
++        ) and len(set(stamps)) == 1:
++            revision = str(int(stamps[0]))
++
++    # A describes the distribution that sampled only when the engine's recording mode agrees.
++    options = OmegaConf.to_container(config, resolve=True)
++    ref = options["actor_rollout_ref"]
++    trained = ref["actor"].get(actor.strategy, {})
++    engine = ref["rollout"].get("engine_kwargs", {}).get(rollout.name) or {}
++    mode = engine.get("logprobs_mode") or engine.get("logprobs-mode") or rollout.get("logprobs_mode")
++    if rollout.name == "sglang":
++        original = os.getenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in ("true", "1")
++        mode = "raw_logprobs" if original else "processed_logprobs"
++    unfiltered = (
++        rollout.name in ("vllm", "sglang") and rollout.get("do_sample", True)
++        and rollout.top_p == 1 and rollout.top_k in (-1, 0) and rollout.get("min_p", 0) == 0
++        and rollout.get("repetition_penalty", 1) == 1 and rollout.get("frequency_penalty", 0) == 0
++        and rollout.get("presence_penalty", 0) == 0 and not engine.get("logits_processors")
++        and not engine.get("override_generation_config")
++    )
++    temperature = rollout.temperature
++    raw = unfiltered and mode in ("processed_logprobs", "raw_logprobs") and temperature == 1
++    transformed = unfiltered and mode == "processed_logprobs" and 0 < temperature < math.inf and temperature != 1
++    try:
++        engine_version = package_version(rollout.name)
++    except PackageNotFoundError:
++        engine_version = "unrecorded"
++
++    # Hash private model paths and options. Exclude seeds, run names and router replay itself.
++    layout = {
++        name: {k: v for k, v in cfg.items() if k.endswith(("parallel_size", "dtype"))}
++        for name, cfg in (("engine", ref["rollout"]), ("trainer", trained))
++    }
++    identity = [ref["model"], ref["rollout"].get("quantization"), trained.get("qat"), layout, engine]
++    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
 +    device = torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
 +    manifest = {
 +        "format": "rewardcheck.parity/1",
 +        "origin": "verl",
 +        "evidence": {
-+            "rollout_revision": str(versions.pop()) if len(versions) == 1 and None not in versions else None,
++            "rollout_revision": revision,
 +            "actor_revision": str(version),
 +            "source": "frozen_recompute",
 +            "inputs_matched": inputs_matched,
-+            "raw_t1_unfiltered": unfiltered and rollout.temperature == 1,
-+            # Both sides divide by the temperature. Only vLLM renormalizes what a filter leaves.
-+            "transform": f"temperature={rollout.temperature:g}" if unfiltered and rollout.temperature != 1 else None,
++            "raw_t1_unfiltered": raw,
++            "transform": f"temperature={temperature:g}" if transformed else None,
 +            "environment": ", ".join(
 +                [
-+                    f"{device} x{config.trainer.n_gpus_per_node}",
-+                    f"verl {verl.__version__}",
-+                    f"{rollout.name} tp={rollout.tensor_model_parallel_size}",
-+                    f"{actor.strategy} {' '.join(layout)}",
++                    f"driver {device}, {config.trainer.nnodes}x{config.trainer.n_gpus_per_node} GPUs configured",
++                    f"verl {verl.__version__}, torch {torch.__version__}, CUDA {torch.version.cuda}",
++                    f"{rollout.name} {engine_version} {rollout.dtype} tp={rollout.tensor_model_parallel_size}",
++                    f"{actor.strategy} {trained.get('dtype', 'unrecorded')}",
++                    f"{mode} T={temperature} model/layout={fingerprint}",
 +                ]
 +            ),
 +            "routes": routes if complete else None,
-+            "run_id": uuid.uuid4().hex,
++            "run_id": run_id or os.urandom(16).hex(),
 +        },
 +        "context": {
 +            "framework": "verl",
-+            "options": flat_options(OmegaConf.to_container(config, resolve=True)),
++            "options": flat_options(options),
++            "input_check": "actor input_ids vs single-turn agent prompt and response",
++            "sampling": {"temperature": temperature, "logprobs_mode": mode, "actor_temperature": temperature},
 +        },
 +        "problems": [],
 +        "samples": samples,
@@ -149,34 +190,4 @@
 +            json.dump(content, f, allow_nan=False)
 +
 +
- def main() -> int:
-     args = parse_args()
-     if args.refit_rounds < 1:
-@@ -318,7 +421,7 @@
-             }
-         }
-     )
--    agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config)
-+    agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config, 0 if args.capture_dir else None)
- 
-     raw_prompts = [[{"role": "user", "content": q}] for q in QUESTIONS]
-     batch = DataProto(
-@@ -333,7 +436,7 @@
-     refit_runs = []
-     for round_index in range(args.refit_rounds):
-         if round_index:
--            checkpoint_manager.update_weights()
-+            checkpoint_manager.update_weights(global_steps=round_index if args.capture_dir else None)
-         result = agent_loop_manager.generate_sequences(prompts=batch)
-         checkpoint_manager.sleep_replicas()
-         result.meta_info.pop("timing", None)
-@@ -341,6 +444,9 @@
-         result.meta_info["temperature"] = config.actor_rollout_ref.rollout.temperature
-         result.meta_info["global_token_num"] = torch.sum(result.batch["attention_mask"], dim=-1).tolist()
-         result = result.union(compute_old_log_prob(actor_rollout_wg, result))
-+        if args.capture_dir:
-+            path = os.path.join(os.path.expanduser(args.capture_dir), f"round{round_index}")
-+            save_capture(result, config, round_index, path)
- 
-         old_log_probs = result.batch["old_log_probs"]
-         rollout_log_probs = result.batch["rollout_log_probs"]
+ if __name__ == "__main__":
