@@ -42,7 +42,7 @@
 ### Testing and packaging
 
 - Added [upstream checks](CONTRIBUTING.md#check-against-upstream-code) for PureJaxRL, MAPPO and NVIDIA NeMo RL, and [opt-in CUDA tests](CONTRIBUTING.md#cuda-checks) for PPO, A2C, RecurrentPPO and tensor inputs.
-- The package now installs a `rewardcheck` command. Separate Python source budgets allow 2,100 lines for core and CLI and 4,000 for parity.
+- The package now installs a `rewardcheck` command. Separate Python source budgets allow 2,100 lines for core and CLI and 4,150 for parity.
 - Tested the base package on Python 3.10 through 3.14. The optional dependencies start at `stable-baselines3>=2.0.0` and `trl>=1.6.0`.
 - Adopted the [Apache License 2.0](LICENSE). Both the wheel and source distribution include the license and README metadata.
 - Added a [trainer guide](docs/README.md), [security guidance](SECURITY.md) and issue forms for bug reports and framework requests.

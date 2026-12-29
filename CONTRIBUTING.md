@@ -31,7 +31,7 @@ Use the same environment to run the full base checks.
 ```
 
 This runs Ruff, strict mypy and the base tests. It budgets 2,100 lines for the core package and CLI
-and 4,000 lines for `src/rewardcheck/parity`, counting all Python source lines. Use only the standard library for numerical checks and report
+and 4,150 lines for `src/rewardcheck/parity`, counting all Python source lines. Use only the standard library for numerical checks and report
 types. Keep optional framework imports in the adapters.
 
 ## Write a regression test
