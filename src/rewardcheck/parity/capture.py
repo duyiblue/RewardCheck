@@ -508,6 +508,14 @@ def from_verl(
     trace = _verl_inputs(trace, inputs, engine, attention, {str(k): i for i, k in enumerate(names)})
     bounds = [_plain(get(name)) for name in ("min_global_steps", "max_global_steps")]
     evidence, clash = _verl_weights(trace.evidence, bounds, masks)
+    # The verl agent loop stores one empty dict per text-only response.
+    media = _plain(get("multi_modal_inputs"))
+    if (
+        evidence.inputs_matched
+        and media is not None
+        and any(item is not None and (not isinstance(item, dict) or bool(item)) for item in media)
+    ):
+        evidence = replace(evidence, inputs_matched=None)
     experts = _split(get("routed_experts"))
     if (
         experts is not None

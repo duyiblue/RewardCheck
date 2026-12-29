@@ -363,14 +363,36 @@ def test_refits_share_a_run_and_numerical_settings_change_the_environment(upstre
         environments.add(changed.evidence.environment)
 
 
-def test_no_text_only_evidence_for_multimodal_inputs(upstream, tmp_path):
+@pytest.mark.parametrize("kind", ["empty", "mixed_empty", "image", "image_and_wrong_ids"])
+def test_patch_and_adapter_distinguish_text_placeholders_from_media(upstream, tmp_path, kind):
     import numpy as np
+    import torch
 
     save, config, DataProto = upstream
     data = batch(DataProto)
-    data.non_tensor_batch["multi_modal_inputs"] = np.array([{"image": 1}] * len(data), dtype=object)
+    # AgentLoopWorker._compute_multi_modal_inputs returns {} without a processor.
+    media = np.array([{} for _ in range(len(data))], dtype=object)
+    if kind == "mixed_empty":
+        media[1] = None
+    if kind.startswith("image"):
+        media[2] = {"pixel_values": torch.ones(3, 2, 2)}
+    data.non_tensor_batch["multi_modal_inputs"] = media
+    engine = [
+        tokens[kept.bool()].tolist()
+        for tokens, kept in zip(data.batch["input_ids"], data.batch["attention_mask"], strict=True)
+    ]
+    if kind == "image_and_wrong_ids":
+        data.batch["input_ids"][2, 10] += 1
     save(data, config, 0, str(tmp_path))
-    case = parity.load(tmp_path)
-    assert case.evidence.inputs_matched is None
-    report = parity.check(case, gate=GATE)
-    assert (report.status, report.next_probe) == ("UNKNOWN", "compare_input_ids")
+    ev = parity.Evidence(actor_revision="0", source="frozen_recompute", raw_t1_unfiltered=True)
+    direct = parity.from_verl(data, engine_ids=engine, evidence=ev)
+    for case in (parity.load(tmp_path), direct):
+        report = parity.check(case, gate=GATE)
+        if kind == "image_and_wrong_ids":
+            assert case.evidence.inputs_matched is False
+            assert (report.status, report.next_probe) == ("FAIL", "fix_first_input_divergence")
+        elif kind == "image":
+            assert case.evidence.inputs_matched is None
+            assert (report.status, report.next_probe) == ("UNKNOWN", "compare_input_ids")
+        else:
+            assert case.evidence.inputs_matched and report.ok, report

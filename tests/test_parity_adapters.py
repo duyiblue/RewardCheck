@@ -1227,3 +1227,22 @@ def test_verl_no_attention_does_not_count_right_padding_as_a_sampled_token():
     del batch["prompts"]
     case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
     assert parity.check(case, gate=gate).status == "UNKNOWN"
+
+
+def test_verl_multimodal_inputs_need_more_than_matching_text():
+    a, c, ids, prompts = scores()
+    batch = verl(a, c, ids, prompts)
+    engine = [p + r for p, r in zip(prompts, ids, strict=True)]
+    media = [{} for _ in ids]
+    batch["multi_modal_inputs"] = Tensor(media)
+    asked = replace(EVIDENCE, inputs_matched=None)
+    case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert parity.check(case, gate=GATE).ok
+    media[0] = {"pixel_values": Tensor([1, 2])}
+    for evidence in (asked, EVIDENCE):
+        case = parity.from_verl(batch, engine_ids=engine, evidence=evidence)
+        assert case.evidence.inputs_matched is None
+        assert parity.check(case, gate=GATE).status == "UNKNOWN"
+    engine[0][0] += 1
+    case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert parity.check(case, gate=GATE).status == "FAIL"
