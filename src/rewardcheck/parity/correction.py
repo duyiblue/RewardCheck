@@ -6,7 +6,7 @@ import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from ..gae import _coarse, _is_num, _plain
+from ..gae import _cell_problem, _coarse, _finite, _is_num, _plain
 from ..report import Finding, Report
 from .capture import Trace, place
 from .triage import is_score
@@ -14,8 +14,12 @@ from .triage import is_score
 CLAMP = 20.0  # verl bounds the log ratio here before it takes the exponential
 
 
+def _positive(value: Any) -> bool:
+    return _is_num(value) and _finite(value) and bool(value > 0)
+
+
 def _is_pair(value: Any) -> bool:
-    pair = isinstance(value, (tuple, list)) and len(value) == 2 and all(map(_is_num, value))
+    pair = isinstance(value, (tuple, list)) and len(value) == 2 and all(map(_positive, value))
     return pair and bool(value[0] <= value[1])
 
 
@@ -29,12 +33,17 @@ def in_order(value: Any, keys: Iterable[str]) -> Any:
     if not isinstance(value, Mapping):
         return value
     named = {str(key): row for key, row in value.items()}
+    if len(named) != len(value):  # for example, 7 and "7" name the same sample
+        return []
     return [named.pop(key, None) for key in keys] + list(named.values())
 
 
 def fits(grid: Any, sizes: list[int]) -> bool:
     """One value for every response token."""
-    return [len(x) if isinstance(x, (list, tuple)) else None for x in grid] == sizes
+    return (
+        isinstance(grid, (list, tuple))
+        and [len(x) if isinstance(x, (list, tuple)) else None for x in grid] == sizes
+    )
 
 
 def check_correction(
@@ -58,8 +67,8 @@ def check_correction(
     keys = [row.key for row in trace.rows]
     weights, mask = in_order(weights, keys), in_order(mask, keys)
     scope = f"{trace.origin}, token-level rollout correction, cap={cap}, keep={keep}"
-    if not (cap is None or _is_num(cap) or _is_pair(cap)) or not (keep is None or _is_pair(keep)):
-        raise ValueError("cap is a number or a (low, high) pair, keep is a (low, high) pair")
+    if not (cap is None or _positive(cap) or _is_pair(cap)) or not (keep is None or _is_pair(keep)):
+        raise ValueError("cap and keep need finite positive bounds, ordered (low, high) for pairs")
 
     def unknown(reason: str) -> Report:
         return Report((Finding("UNKNOWN", "correction_input", reason=reason),), scope)
@@ -79,7 +88,14 @@ def check_correction(
     given = [[1.0] * size for size in sizes] if weights is None else _plain(weights)
     if not rows or not (fits(given, sizes) and fits(after, sizes)):
         return unknown("weights and mask need one value for every response token of the case")
-    for row in rows:
+    for row, marks in zip(rows, after, strict=True):
+        for t, mark in enumerate(marks):
+            status, problem = _cell_problem(mark, True)
+            if problem:
+                error = Finding(
+                    status, "correction_mask", place(row.key, t), reason=f"mask {problem}"
+                )
+                return Report((error,), scope)
         for a, c, kept in zip(row.rollout, row.actor, row.mask, strict=True):
             if kept and not (is_score(a) and is_score(c)):
                 return unknown("a score is no log probability, so no ratio follows from it")
@@ -110,8 +126,9 @@ def check_correction(
                 expected = min(ratio, cap)
             touched = touched or (stays and abs(expected - 1) > 1e-3)
             x = own[t]
-            if stays and not (_is_num(x) and abs(x - expected) <= 1e-4 * max(1.0, expected)):
-                seen = float(x) if _is_num(x) else None
+            seen = float(x) if _is_num(x) and _finite(x) else None
+            valid = seen is not None and seen >= 0 and (seen == 0) == (expected == 0)
+            if stays and not (valid and abs(x - expected) <= 1e-4 * max(1.0, expected)):
                 reason = f"weight of a token with ratio {ratio:.4g}"
                 findings.append(Finding("FAIL", "correction_weight", spot, expected, seen, reason))
         changed += [row.key] if touched else []

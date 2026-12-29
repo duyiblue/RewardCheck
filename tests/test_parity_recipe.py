@@ -4,7 +4,7 @@ import math
 import random
 import shlex
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
@@ -1607,6 +1607,47 @@ def test_corrections_outside_the_declared_rule_are_not_judged():
     for rule in ({"cap": "0.5_2.0"}, {"cap": (2, 0.5)}, {"keep": 2}, {"keep": (0.5, None)}):
         with pytest.raises(ValueError, match="low, high"):
             status(**rule)
+
+
+@pytest.mark.parametrize("flag", [math.nan, math.inf, -1, 0.5, 2, "0", None])
+def test_corrected_masks_require_finite_binary_values_even_on_padding(flag):
+    case = trace([[-1, -1, 0]], [[-1, -1, 0]], mask=[[1, 1, 0]])
+    for t in (0, 2):
+        mask = [[True, 1.0, False]]
+        assert parity.check_correction(case, mask=mask, keep=(0.5, 2)).ok
+        mask[0][t] = flag
+        report = parity.check_correction(case, mask=mask, keep=(0.5, 2))
+        assert not report.ok and report.findings[0].check == "correction_mask"
+        assert report.findings[0].position == f"sample=0 response_token={t}"
+
+
+@pytest.mark.parametrize("bound", [0, -1, math.inf, math.nan, True, 10**400])
+def test_correction_bounds_are_positive_and_finite(bound):
+    case = trace([[-1]], [[-1]])
+    for rule in ({"cap": bound}, {"cap": (bound, 2)}, {"keep": (0.5, bound)}):
+        with pytest.raises(ValueError, match="finite positive"):
+            parity.check_correction(case, weights=[[-1]], mask=[[1]], **rule)
+
+
+def test_correction_checks_the_weight_domain_and_exact_zero_before_tolerance():
+    case = trace([[-1, -1]], [[-20, -1]])
+    for bad in (-1e-8, 0, math.nan, math.inf, 10**400):
+        report = parity.check_correction(case, weights=[[bad, 1]], cap=2)
+        assert report.status == "FAIL"
+        assert report.findings[0].position == "sample=0 response_token=0"
+        json.dumps(asdict(report), allow_nan=False)
+    assert parity.check_correction(case, weights=[[math.exp(-19), 1]], cap=2).ok
+    assert parity.check_correction(case, weights=[[0, 1]], cap=(0.5, 2)).ok
+    assert parity.check_correction(case, weights=[[1e-8, 1]], cap=(0.5, 2)).status == "FAIL"
+
+
+def test_scalar_or_ambiguous_correction_rows_cannot_pass():
+    case = trace([[-1]], [[-1]])
+    for invalid in (1, {0: [2], "0": [1]}):
+        assert parity.check_correction(case, weights=invalid, cap=2).status == "UNKNOWN"
+        assert parity.check_correction(case, mask=invalid, keep=(0.5, 2)).status == "UNKNOWN"
+        report = parity.check_correction(case, weights=[[1]], cap=2, mask=invalid)
+        assert report.status == "UNKNOWN"
 
 
 def test_what_the_loss_reads_in_another_order_is_matched_by_sample_id():
