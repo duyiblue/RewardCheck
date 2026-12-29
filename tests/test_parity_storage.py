@@ -63,3 +63,16 @@ def test_sharing_preserves_swap_evidence_without_ids(tmp_path, same_text):
         assert all(r.tokens is None and r.context is None for r in shared.rows)
         assert shared.rows[0].token_groups == (0,) * n
         assert parity.check(shared, gate=GATE) == original
+
+
+def test_a_shared_job_difference_is_only_a_count(tmp_path):
+    private = "EXAMPLE_DO_NOT_SHARE"
+    case = replace(
+        trace(*scores()), context={"options": ["a=1"], "job_options": [f"key={private}"]}
+    )
+    details = parity.check(case, gate=GATE).job_differs
+    assert private in str(details)
+    run = parity.save(case, tmp_path / "private", job_differs=details)
+    copy = parity.share(run, tmp_path / "copy")
+    assert private not in copy.read_text()
+    assert parity.load(copy).context["job_differs"] == 2

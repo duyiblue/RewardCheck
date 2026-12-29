@@ -226,7 +226,9 @@ def share(run: str | Path, directory: str | Path) -> Path:
         for row in case.rows
     )
     context = {name: value for name, value in case.context.items() if name in PUBLIC}
-    if differs := case.context.get("job_differs") or len(job_differs(case)):
+    recorded = case.context.get("job_differs")
+    differs = recorded if type(recorded) is int and recorded > 0 else len(job_differs(case))
+    if differs:
         context["job_differs"] = differs
     held = {str(sample["key"]): sample for sample in samples}
     extra = {

@@ -188,6 +188,8 @@ If you already applied rejection sampling, set `after_correction=True` and pass 
 
 `from_verl` also reads a padded `DataProto`, a `TensorDict` or a plain dictionary with the same names. To test engine and trainer without training, [this patch](../patches/verl-capture.patch) adds an optional `--capture-dir` to verl's own `scripts/rollout_logprob_diff.py`. It also numbers the script's weight updates, so that a capture can name them.
 
+The patch is tested against verl [8cbf2fe](https://github.com/verl-project/verl/commit/8cbf2fe24c5eaf359170a88ca4c6ef715411b9d3) and [5b33761](https://github.com/verl-project/verl/commit/5b337616684d54adbecea4186599725c6c9ce13b). Refit rounds in one job share a run ID. Multimodal input equality remains unknown without the media. Check worker versions yourself. The fingerprint reflects the driver’s view of the model, dtype, library versions, layout and scoring configuration. For SGLang, `SGLANG_RETURN_ORIGINAL_LOGPROB` can select raw scores.
+
 ### slime
 
 Start the job with `--dump-details runs/dump --get-mismatch-metrics`. The second option makes slime score the old policy in a pass of its own.
