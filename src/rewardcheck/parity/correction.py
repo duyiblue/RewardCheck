@@ -48,7 +48,10 @@ def fits(grid: Any, sizes: list[int]) -> bool:
 
 
 def _f32(x: float) -> float:
-    return float(struct.unpack("f", struct.pack("f", x))[0])
+    try:
+        return float(struct.unpack("f", struct.pack("f", x))[0])
+    except OverflowError:  # Python 3.14 raises where earlier native packing returned infinity.
+        return math.copysign(math.inf, x)
 
 
 def _rule(
