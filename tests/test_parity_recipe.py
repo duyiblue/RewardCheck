@@ -2064,3 +2064,27 @@ def test_tiny_importance_weights_still_need_relative_accuracy(precision):
         assert parity.check_correction(case, weights=[[expected]], cap=cap, precision=precision).ok
         bad = parity.check_correction(case, weights=[[1e-4]], cap=cap, precision=precision)
         assert bad.status == "FAIL" and bad.findings[0].check == "correction_weight"
+
+
+def test_repeat_evidence_reaches_the_final_r3_verdict_without_bare_rechecks(monkeypatch):
+    from rewardcheck.parity import trials
+
+    cluster = Cluster()
+    measured = set()
+    for answer in cluster.answers.values():
+        if "trace" in answer:
+            case = answer["trace"]
+            answer["actor_again"] = {r.key: r.actor for r in case.rows}
+            measured.add(case.evidence.run_id)
+    seen = Counter()
+
+    def observe(case, **kwargs):
+        if case.evidence.run_id in measured:
+            seen[case.evidence.run_id] += 1
+            assert kwargs.get("actor_again")
+        return parity.check(case, **kwargs)
+
+    monkeypatch.setattr(trials, "check", observe)
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert decision.label == "COMPATIBLE_ON_PROBES", decision
+    assert seen == Counter(measured)

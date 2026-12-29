@@ -7,7 +7,7 @@ import json
 import math
 import shlex
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import median
@@ -69,6 +69,12 @@ def evaluate_r3(control: Trace, replay: Trace, rollback: Trace, *, gate: Gate) -
     The three runs score the same responses with the same weights and the same recorded experts.
     A pass makes the option a candidate on this batch, not a certified change.
     """
+    return _effect(control, replay, rollback, gate, lambda run: check(run, gate=gate))
+
+
+def _effect(
+    control: Trace, replay: Trace, rollback: Trace, gate: Gate, assess: Callable[[Trace], Result]
+) -> Report:
     runs = dict(zip(TRIO, (control, replay, rollback), strict=True))
     scope = f"R3 on {len(control.rows)} fixed responses: control, replay, rollback"
     findings: list[Finding] = []
@@ -90,7 +96,7 @@ def evaluate_r3(control: Trace, replay: Trace, rollback: Trace, *, gate: Gate) -
             unknown(f"control and {name}: {why}")
     if findings:
         return Report(tuple(findings), scope)
-    results = {name: check(run, gate=gate) for name, run in runs.items()}
+    results = {name: assess(run) for name, run in runs.items()}
     for name, result in results.items():
         if result.status == "UNKNOWN" or not result.metrics:
             unknown(f"the {name} could not be judged: {result.findings[0].reason}")
@@ -286,8 +292,20 @@ def verify_r3(
     buckets: Sequence[str] = ("short", "long"),
 ) -> Decision:
     """Certify the option only when it also holds on new prompts, after an update and in cost."""
+    return _certify(
+        control, replay, rollback, gate=gate, validation=validation, buckets=buckets,
+        min_throughput=min_throughput, max_peak_gib=max_peak_gib,
+        assess=lambda run: check(run, gate=gate),
+    )  # fmt: skip
+
+
+def _certify(
+    control: Trace, replay: Trace, rollback: Trace, *, gate: Gate, validation: Validation,
+    min_throughput: float, max_peak_gib: float | None, buckets: Sequence[str],
+    assess: Callable[[Trace], Result],
+) -> Decision:  # fmt: skip
     check_limits(buckets, min_throughput, max_peak_gib)
-    findings = list(evaluate_r3(control, replay, rollback, gate=gate).findings)
+    findings = list(_effect(control, replay, rollback, gate, assess).findings)
     home, recipe = control.evidence, replay.evidence.recipe_id
     ran = {run.evidence.run_id for run in (control, replay, rollback)}
     asked = {row.context for row in control.rows}
@@ -332,7 +350,7 @@ def verify_r3(
         ran.add(evidence.run_id)
         known.update(_answers(run))
         routes.add(evidence.routes)
-        return check(run, gate=gate)
+        return assess(run)
 
     tested = [b for b in buckets if validation.holdout.get(b) and validation.holdout[b][0].rows]
     for bucket in buckets:
@@ -510,7 +528,9 @@ def _repeated(case: Trace, control: Trace, beyond: Sequence[tuple[str, int]]) ->
     return sum(now[k][t] * math.copysign(1, was[k][t]) > abs(was[k][t]) / 2 for k, t in beyond)
 
 
-def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any]) -> str:
+def _examine(
+    todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any], checked: dict[int, Result]
+) -> str:
     """Note what came back, and stop the plan where that is no evidence for its step.
 
     Returns what the step leaves open although the plan can go on.
@@ -568,7 +588,7 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
         if 2 * again <= len(beyond):
             reason = f"{again} of the {len(beyond)} failing tokens of the case fail again, so "
             raise _Stop(f"{reason}recording changes the failure or it comes and goes")
-    # The effect and holdout comparisons below see only the traces. Qualify repeats here.
+    # A numerical failure can be an eligible control. Bad repeat evidence cannot.
     if later:
         if trace.evidence.transform and ("prefill" in later or "prefill_again" in later):
             raise _Stop("prefill cannot be compared with transformed scores")
@@ -581,6 +601,7 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
     recipe = evidence.recipe_id or names.get(step.options, "record")
     evidence = replace(evidence, recipe_id=recipe, fixed_case=evidence.fixed_case or "the case")
     got["trace"] = replace(trace, evidence=evidence)
+    checked[id(got["trace"])] = result
     return ""
 
 
@@ -602,6 +623,13 @@ def verify(
         return Decision((Finding(todo.result.status, "plan", reason=reason),), scope, plan=todo)
     findings, trials, remarks = list[Finding](), list[dict[str, Any]](), list[str]()
     done, left, stop = dict[str, dict[str, Any]](), budget_gpu_minutes, ""
+    # Keep the exact checks (including repeats) for the traces held in done. The run IDs
+    # come from the runner and are not known to be unique until certification finishes.
+    checked: dict[int, Result] = {}
+
+    def observed(run: Trace) -> Result:
+        return checked[id(run)]
+
     shown = tuple[Finding, ...]()  # that replaying removes the failure of the case
     starts = list[list[tuple[str, str]]]()  # what the runs were started from
     if not budget_gpu_minutes > 0:
@@ -619,7 +647,7 @@ def verify(
             entry |= {"state": "done", "gpu_minutes": got["gpu_minutes"]}
             entry["receipt"] = _receipt(got)
             left -= got["gpu_minutes"]
-            if remark := _examine(todo, step, got, entry):
+            if remark := _examine(todo, step, got, entry, checked):
                 entry["open"] = remark
                 remarks.append(f"{step.name}: {remark}")
             if step.name not in ("prefill", "layer_diff"):
@@ -628,7 +656,7 @@ def verify(
                 if starts[-1] != starts[0]:
                     raise _Stop("started from another checkpoint than the runs before it")
             if step.name == "r3_rollback":
-                effect = evaluate_r3(*_trio(done), gate=todo.gate)
+                effect = _effect(*_trio(done), todo.gate, observed)
                 entry["r3"] = str(effect)
                 if not effect.ok:
                     reason = "replaying the experts is not supported by this batch"
@@ -669,8 +697,8 @@ def verify(
         equal_work=cost.get("equal_work"),
         peak_gib=cost.get("peak_gib"),
     )
-    decision = verify_r3(
-        *_trio(done), gate=todo.gate, validation=validation, buckets=todo.buckets,
+    decision = _certify(
+        *_trio(done), gate=todo.gate, validation=validation, buckets=todo.buckets, assess=observed,
         min_throughput=todo.min_throughput, max_peak_gib=todo.max_peak_gib,
     )  # fmt: skip
     note = "; ".join(filter(None, (decision.note, *remarks, untested(todo.result.job_differs))))
