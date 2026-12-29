@@ -20,7 +20,7 @@ from .compare import Gate, Result, check, untested
 from .layers import read_layers
 from .recipe import Plan, Runner, Step, apply, check_limits, control_problem
 from .storage import LATER, load, rescored
-from .triage import CHANCE, CROSS
+from .triage import CHANCE, CROSS, NO_PREFILL
 
 CERTIFIED, UNCHANGED = "COMPATIBLE_ON_PROBES", "KEEP_ORIGINAL"
 PRODUCTS = ("report.json", "trials.jsonl", "recipe.patch", "replay.json")
@@ -515,7 +515,9 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
 
     Returns what the step leaves open although the plan can go on.
     """
-    later = {name: got.get(name) for name in LATER}
+    later = {name: got[name] for name in LATER if name in got}
+    if any(not isinstance(scores, Mapping) for scores in later.values()):
+        raise _Stop("later scores must be listed by sample")
     if step.name == "prefill":
         given = got.get("prefill") or {}
         if left := [key for key in step.samples if not given.get(key)]:
@@ -526,7 +528,7 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
             raise _Stop(f"the scores ask for {result.next_probe} first", "FAIL")
         if problem := control_problem(todo.case, result, todo.gate):
             raise _Stop(f"the prefill does not establish a comparison: {problem}")
-        once = [name for name in LATER[1:] if not later[name]]
+        once = [name for name in LATER[1:] if not later.get(name)]
         return f"noise was not measured, {' and '.join(once)} did not come back" if once else ""
     if step.name == "layer_diff":
         wanted = got.get("expected") or {}
@@ -544,8 +546,8 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
     trace = got.get("trace")
     if not isinstance(trace, Trace):
         raise _Stop("no capture came back")
-    alone = check(trace, gate=todo.gate)
-    entry |= {"run_id": trace.evidence.run_id, **_shown(alone)}
+    result = check(trace, gate=todo.gate, **later)
+    entry |= {"run_id": trace.evidence.run_id, **_shown(result)}
     saved, fixed = trace.context.get("options"), step.name.startswith("r3_")
     for listed in (saved, got.get("options", saved)):  # the receipt may list them as well
         entry["options_after"] = _ran(step, listed, "capture")
@@ -566,11 +568,13 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
         if 2 * again <= len(beyond):
             reason = f"{again} of the {len(beyond)} failing tokens of the case fail again, so "
             raise _Stop(f"{reason}recording changes the failure or it comes and goes")
-    if any(value is not None for value in later.values()):
-        second = check(trace, gate=todo.gate, **later)
-        if second.next_probe not in (alone.next_probe, *(() if alone.ok else (CROSS,))):
-            raise _Stop(f"the scores measured later ask for {second.next_probe} first")
-        if second.next_probe == CROSS and (problem := control_problem(trace, second, todo.gate)):
+    # The effect and holdout comparisons below see only the traces. Qualify repeats here.
+    if later:
+        if trace.evidence.transform and ("prefill" in later or "prefill_again" in later):
+            raise _Stop("prefill cannot be compared with transformed scores")
+        if problem := control_problem(trace, result, todo.gate):
+            if result.next_probe not in (NO_PREFILL, CROSS):
+                raise _Stop(f"the scores measured later ask for {result.next_probe} first")
             raise _Stop(f"the scores measured later cannot be compared: {problem}")
     # Compared above, so these names need not be recorded. Those that are have to fit as well.
     names = {todo.options: "original", apply(todo.options, todo.recipe): "r3"}

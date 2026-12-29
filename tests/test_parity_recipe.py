@@ -799,6 +799,16 @@ def test_unusable_prefill_already_on_disk_also_rules_out_r3():
     assert not parity.plan(case, result, max_peak_gib=75).recipe
 
 
+@pytest.mark.parametrize("limits", [{"max_gap": 0.8}, {"max_tail_rate": 0.0}])
+def test_one_repeat_gap_can_rule_out_r3_before_the_trials(limits):
+    case = moe()
+    again = {r.key: list(r.actor) for r in case.rows}
+    again["0"][0] -= 1
+    result = parity.check(case, gate=replace(GATE, **limits), actor_again=again)
+    assert result.metrics["C/C"].p99 == 0
+    assert not parity.plan(case, result, max_peak_gib=75).recipe
+
+
 def test_a_plan_is_verified_and_exported(tmp_path):
     todo = make(moe(), max_peak_gib=75)
     decision = parity.verify(todo, runner=Cluster(), budget_gpu_minutes=60)
@@ -1175,6 +1185,90 @@ def test_steps_that_measured_too_little_are_named(tmp_path):
     missed = {"layers": layers, "expected": {"names": ["attn"], "layers": [0, 1]}}
     decision = parity.verify(todo, runner=Cluster(layer_diff=missed), budget_gpu_minutes=60)
     assert "layer=1 attn" in decision.trials[1]["layers"]
+
+
+@pytest.mark.parametrize(
+    "step", ["r3_control", "r3_rollback", "holdout_short_original", "holdout_long_original"]
+)
+def test_a_broken_repeat_cannot_certify_an_original_even_with_the_same_probe(step, tmp_path):
+    cluster = Cluster()
+    answer = cluster.answers[step]
+    case = answer["trace"]
+    answer["actor_again"] = {r.key: [2.0] * len(r.mask) for r in case.rows}
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label, decision.recipe) == ("UNKNOWN", "KEEP_ORIGINAL", ())
+    assert cluster.asked[-1] == step
+    trial = next(t for t in decision.trials if t["step"] == step)
+    assert trial["next_probe"] == parity.check(case, gate=GATE).next_probe
+    assert any(f["check"] == "parity_value" for f in trial["findings"])
+    for name in ("recipe.patch", "replay.json"):
+        (tmp_path / name).write_text("old")
+    assert {f.name for f in decision.export(tmp_path).iterdir()} == {"report.json", "trials.jsonl"}
+
+
+def test_repeats_need_matching_samples_tokens_and_scores():
+    cluster = Cluster()
+    answer = cluster.answers["r3_control"]
+    row = answer["trace"].rows[0]
+    wrong = list(zip(row.rollout, row.tokens, strict=True))
+    wrong[0] = (row.rollout[0], row.tokens[0] + 1)
+    todo = make(moe(), max_peak_gib=75)
+    for column, malformed in (
+        ("prefill", {row.key: wrong}),
+        ("prefill_again", {row.key: wrong}),
+        ("actor_again", {row.key: (math.nan, *row.actor[1:])}),
+        ("actor_again", {row.key: row.actor[:-1]}),
+        ("actor_again", {"unknown": row.actor}),
+        ("actor_again", {}),
+        ("actor_again", None),
+    ):
+        cluster.answers["r3_control"] = {**answer, column: malformed}
+        decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+        assert cluster.asked[-1] == "r3_control" and decision.label == "KEEP_ORIGINAL", decision
+
+
+def test_a_stable_repeat_preserves_a_real_failure_with_replay():
+    replay = run("r2", "r3", 1.0)
+    cluster = Cluster(
+        r3_replay={"trace": replay, "actor_again": {r.key: r.actor for r in replay.rows}}
+    )
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert decision.status == "FAIL" and "replaying does not bring" in str(decision)
+
+
+@pytest.mark.parametrize("column", ["prefill", "prefill_again"])
+def test_a_prefill_cannot_be_ignored_on_a_transformed_trial(column):
+    cluster = Cluster()
+    answer = cluster.answers["holdout_short_recipe"]
+    case = answer["trace"]
+    changed = replace(case.evidence, raw_t1_unfiltered=False, transform="temperature=0.8")
+    answer["trace"] = replace(case, evidence=changed)
+    answer[column] = {r.key: list(zip(r.rollout, r.tokens, strict=True)) for r in case.rows}
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert "prefill cannot be compared" in str(decision) and decision.label == "KEEP_ORIGINAL"
+
+
+@pytest.mark.parametrize("column", ["prefill", "prefill_again", "actor_again"])
+def test_controls_must_also_repeat_where_the_primary_scores_agreed(column):
+    cluster = Cluster()
+    answer = cluster.answers["r3_rollback"]
+    rows = answer["trace"].rows
+    if column == "prefill_again":
+        answer["prefill"] = {r.key: list(zip(r.rollout, r.tokens, strict=True)) for r in rows}
+    for noise, label in ((0.0001, "COMPATIBLE_ON_PROBES"), (1.0, "KEEP_ORIGINAL")):
+        answer[column] = {}
+        for row in rows[:2]:
+            pairs = zip(row.rollout, row.actor, row.tokens, strict=True)
+            for a, c, token in pairs:
+                shift = noise if abs(a - c) < 0.1 else 0
+                score = c - shift if column == "actor_again" else (a - shift, token)
+                answer[column].setdefault(row.key, []).append(score)
+        decision = parity.verify(
+            make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60
+        )
+        assert decision.label == label, decision
+    pair = {"prefill": "A/B", "prefill_again": "B/B", "actor_again": "C/C"}[column]
+    assert f"{pair} exceeds the limits" in str(decision)
 
 
 def test_scores_measured_for_a_trial_have_to_agree_with_it():
