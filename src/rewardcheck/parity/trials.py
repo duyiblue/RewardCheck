@@ -30,6 +30,7 @@ STORED = ("--load-debug-rollout-data", "--debug-train-only")  # slime starts no 
 LOSS = ("advantage", "group_baseline", "gae_local", "correction")
 LOSS_ERRORS = (
     "correction_input",
+    "correction_precision",
     "correction_mask",
     "correction_weight",
     "token_broadcast",

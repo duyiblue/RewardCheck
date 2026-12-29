@@ -1958,6 +1958,11 @@ def test_loss_receipts_require_a_known_numerical_check(name):
     assert certify(loss_inputs=Report((Finding("FAIL", name),))).status == "FAIL"
 
 
+def test_inconsistent_precision_is_a_failed_loss_check():
+    report = Report((Finding("FAIL", "correction_precision"),))
+    assert certify(loss_inputs=report).status == "FAIL"
+
+
 @pytest.mark.parametrize("precision", [None, "float32", "float64"])
 def test_tiny_importance_weights_still_need_relative_accuracy(precision):
     for a, c, cap, expected in [(-1, -1, 1e-5, 1e-5), (-0.5, -22, 2, math.exp(-20))]:

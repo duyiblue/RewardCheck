@@ -59,7 +59,7 @@ Read `report.coverage` in Python or `coverage` in the JSON report.
 | `sampling` | Whether A agrees with `processed` on the active sampled tokens, allowing for rounding. A declaration alone leaves this UNKNOWN. Agreement cannot verify the rest of the distribution. |
 | `correction` | Always NOT_CHECKED here. Call [`check_correction`](#check-the-correction-that-reaches-the-loss) on the weights and mask read by the loss. |
 
-A score-only check can pass without a sampling record. If your job requires both, check `report.ok and report.coverage["sampling"] == "PASS"`. A disagreement fails the overall check. Providing processed scores on only some active rows leaves an otherwise passing check UNKNOWN.
+A score-only check can pass without a sampling record. If your job requires both, check `report.ok and report.coverage["sampling"] == "PASS"`. A disagreement fails the overall check. Providing processed scores on only some active rows leaves an otherwise passing check UNKNOWN. A processed row with the wrong number of tokens fails the sampling check. Both cases retain all valid engine and trainer scores for the separate score verdict.
 
 Set `source="bypass_copy"` and the same numbers give **UNKNOWN**. There the trainer reuses the engine's scores, so even a difference of zero proves nothing.
 
@@ -385,7 +385,7 @@ To drive your own cluster, implement the two methods of [`parity.Runner`](../src
 
 ## Check the correction that reaches the loss
 
-Use `precision="float32"` or `"float64"` for the arithmetic that produced the correction. If omitted, rounding-sensitive boundary judgements return UNKNOWN. Masks must be binary, weights finite and nonnegative, and bounds finite, positive and ordered. Both endpoints are included. Nonzero weights must match within a relative error of 0.0001. Zero must match exactly.
+Use `precision="float32"` or `"float64"` for the arithmetic that produced the correction. If omitted, the whole batch must admit a single precision for the mask and weights. If only one of the two precisions fits, the result is UNKNOWN. If neither fits, it is FAIL. Masks must be binary, weights finite and nonnegative, and bounds finite, positive and ordered. Both endpoints are included. Nonzero weights must match within a relative error of 0.0001. Zero must match exactly.
 
 Truncated importance weights soften a mismatch. `check_correction` recomputes token-level weights and rejection from A and C, and compares them with what the loss received.
 
@@ -393,7 +393,7 @@ Truncated importance weights soften a mismatch. `check_correction` recomputes to
 report = parity.check_correction(case, weights=weights, cap=2.0, mask=mask, keep=(0.5, 2.0))
 ```
 
-`cap` truncates `exp(C - A)`. `keep` rejects tokens whose ratio leaves its range, and `mask` is the response mask after that. For a job that only rejects tokens, leave out `weights` and `cap`. Copy the weights before they are cast to half precision. If the loss reads the responses in another order, pass `weights` and `mask` as `{sample: row}` with the sample IDs of the case.
+`cap` truncates `exp(C - A)`. `keep` compares the rounded ratio directly with its inclusive bounds, and `mask` is the response mask after that. For a job that only rejects tokens, leave out `weights` and `cap`. Copy the weights before they are cast to half precision. If the loss reads the responses in another order, pass `weights` and `mask` as `{sample: row}` with the sample IDs of the case.
 
 A pass means the rule was applied as declared. The two sides still disagree. The report names the responses that were reweighted or dropped and counts the tokens that reach the loss.
 
