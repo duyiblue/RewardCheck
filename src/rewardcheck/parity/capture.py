@@ -377,14 +377,16 @@ def from_verl(
     mask: Any = None,
     engine_ids: Any = None,
     buckets: Mapping[str, str] | None = None,
+    after_correction: bool = False,
 ) -> Trace:
     """Pair rollout_log_probs with old_log_probs from a DataProto, a TensorDict or a mapping.
 
     Capture after the old policy was scored and before rollout correction, which overwrites
-    response_mask. If correction already ran, pass the earlier mask as mask. verl keeps one copy
-    of the token IDs, so whether the engine read the same prompt has to come from engine_ids or
-    from the evidence. The weights the engine sampled with are read from min_global_steps and
-    max_global_steps where the batch still carries them.
+    response_mask. If correction already ran, set after_correction and pass the earlier mask as
+    mask. Rejection alone leaves no rollout_is_weights to detect automatically. Compare the
+    trainer's input_ids with prompts and responses where available. Only independent engine_ids
+    or an explicit declaration can establish that the engine read the same tokens. Read weight
+    revisions from min_global_steps and max_global_steps where the batch still carries them.
     """
     evidence, origin = evidence or Evidence(), "verl"
     columns, plain = getattr(batch, "batch", batch), getattr(batch, "non_tensor_batch", {})
@@ -402,7 +404,7 @@ def from_verl(
     if a is None:
         absent.append("rollout_log_probs (set actor_rollout_ref.rollout.calculate_log_probs=True)")
     reason = f"missing {', '.join(absent)}" if absent else ""
-    if not reason and mask is None and get("rollout_is_weights") is not None:
+    if not reason and mask is None and (after_correction or get("rollout_is_weights") is not None):
         reason = "rollout correction already rewrote response_mask, pass the mask from before it"
     if reason:
         found = [_unknown(reason)]
@@ -416,38 +418,61 @@ def from_verl(
         return Trace((), evidence, tuple(found), origin)
     prompts, lengths = get("prompts"), None
     attention, tokens = _plain(get("attention_mask")), _plain(responses)
-    if attention:
-        # Prompts are padded on the left, the attention mask says how far.
-        pairs = zip(attention, tokens, strict=True)
-        seen = [row[: max(len(row) - len(own), 0)] for row, own in pairs]
-        padded = _plain(get("input_ids") if prompts is None else prompts) if any(seen) else None
+    inputs, engine, masks = _plain(get("input_ids")), _plain(engine_ids), _plain(marks)
+    for column in (attention, inputs, engine, masks, prompts):
+        if column is not None and len(column) != len(tokens):
+            return Trace(
+                (), evidence, (_unknown("the columns hold different sample counts"),), origin
+            )
+    if attention is not None:
+        # A padded batch has left-padded prompts and right-padded responses. The attention
+        # mask includes tool output, even when response_mask does not train on it.
+        seen = []
+        for row, own in zip(attention, tokens, strict=True):
+            width = len(row) - len(own)
+            if width < 0 or any(m not in (0, 1) for m in row):
+                return Trace((), evidence, (_unknown("invalid attention_mask"),), origin)
+            if sum(row[width:]) != _end(row[width:]):
+                return Trace((), evidence, (_unknown("responses need right padding"),), origin)
+            seen.append(row[:width])
+        from_input = prompts is None
+        padded = inputs if from_input else _plain(prompts)
         lengths = [sum(map(bool, row)) for row in seen] if any(seen) else None
-        prompts = padded and [
-            [t for t, kept in zip(ids, row, strict=False) if kept]
-            for ids, row in zip(padded, seen, strict=True)
-        ]
+        prompts = None
+        if padded is not None and lengths is not None:
+            for i, (ids, row) in enumerate(zip(padded, seen, strict=True)):
+                width = len(attention[i]) if from_input else len(row)
+                if ids is None or len(ids) != width:
+                    return Trace(
+                        (), evidence, (_unknown("token IDs do not cover attention_mask"),), origin
+                    )
+            prompts = [
+                [t for t, kept in zip(ids, row, strict=False) if kept]
+                for ids, row in zip(padded, seen, strict=True)
+            ]
     elif hasattr(prompts, "shape") and not getattr(prompts, "is_nested", False):
         prompts = None  # padding cannot be told from text
     prompts = _plain(prompts)
     trace = from_arrays(
-        rollout=a, actor=c, mask=marks, responses=tokens, prompts=prompts, engine_ids=engine_ids,
+        rollout=a, actor=c, mask=masks, responses=tokens, prompts=prompts,
         keys=keys, buckets=buckets, evidence=evidence, origin=origin, lengths=lengths,
     )  # fmt: skip
-    steps: list[Any] = []  # the weights before and after each response, both have to be known
-    for name in ("min_global_steps", "max_global_steps"):
-        side = _plain(get(name)) or ()
-        steps += [*side, *[None] * (len(tokens) - len(side))]
-    stamps = [str(int(step)) for step in steps if _is_num(step) and _finite(step)]
-    revisions = set(stamps)
-    clash, evidence = _contradictions(evidence, revisions, set()), trace.evidence
-    if len(revisions) == 1 and len(stamps) == len(steps) and evidence.rollout_revision is None:
-        evidence = replace(evidence, rollout_revision=stamps[0])
+    if len(trace.rows) == len(tokens):
+        trace = _verl_inputs(trace, inputs, engine, attention)
+    bounds = [_plain(get(name)) for name in ("min_global_steps", "max_global_steps")]
+    evidence, clash = _verl_weights(trace.evidence, bounds, masks)
     experts = _split(get("routed_experts"))
-    if experts is not None and (attention or prompts) and evidence.routes is None:
+    if (
+        experts is not None
+        and len(experts) == len(tokens)
+        and (attention or prompts)
+        and evidence.routes is None
+        and not trace.problems
+    ):
         # What the engine read before it sampled the last token of each response. A padded batch
         # starts after the padding, a nested one holds prompt and response and nothing else.
         spans = []
-        for i, own in enumerate(_plain(marks)):
+        for i, own in enumerate(masks):
             row = attention[i] if attention else [1] * (len(prompts[i]) + len(own))
             if any(own) and any(row):
                 spans.append((i, row.index(1), len(row) - own[::-1].index(1) - 1))
@@ -455,6 +480,89 @@ def from_verl(
         routes = route_id(used, [end - start for _, start, end in spans])
         evidence = replace(evidence, routes=routes)
     return replace(trace, evidence=evidence, problems=(*trace.problems, *clash))
+
+
+def _verl_inputs(trace: Trace, inputs: Any, engine: Any, attention: Any) -> Trace:
+    """Compare both copies of the trainer inputs and, independently, what the engine saw."""
+    found = list(trace.problems)
+    compared = engine is not None and any(any(r.mask) for r in trace.rows)
+    for i, row in enumerate(trace.rows):
+        if not any(row.mask) or row.tokens is None:
+            continue
+        width = len(row.mask)
+        kept = attention[i] if attention is not None else None
+        size = sum(map(bool, kept[-width:])) if kept is not None else width
+        if _end(row.mask) > size:
+            t = next(t for t in range(size, width) if row.mask[t])
+            found.append(_fail("attention_mask drops a generated token", place(row.key, t)))
+            continue
+        before = row.context or ()
+        if inputs is not None:
+            fed = inputs[i]
+            if fed is None or (kept is not None and len(fed) != len(kept)):
+                found.append(_unknown("input_ids do not cover the attention mask", place(row.key)))
+                continue
+            if kept is not None:
+                fed = [x for x, use in zip(fed, kept, strict=True) if use]
+            if row.context is None:
+                fed = fed[-size:]
+            split = _divergence(
+                row.key,
+                fed,
+                [*before, *row.tokens[:size]],
+                len(before),
+                "input_ids and the recorded prompts and responses",
+            )
+            if split:
+                found.append(split)
+                continue
+        recorded = engine[i] if engine is not None else None
+        compared &= recorded is not None and row.context is not None
+        if recorded is not None:
+            end = size if kept is not None else _end(row.mask)
+            theirs = recorded if row.context is not None else recorded[-end:]
+            split = _divergence(
+                row.key,
+                theirs,
+                [*before, *row.tokens[:end]],
+                len(before),
+                "the engine and the trainer",
+            )
+            if split:
+                found.append(split)
+    evidence = trace.evidence
+    if any(problem.status == "FAIL" for problem in found):
+        evidence = replace(evidence, inputs_matched=False)
+    elif compared and not found and evidence.inputs_matched is None:
+        evidence = replace(evidence, inputs_matched=True)
+    return replace(trace, evidence=evidence, problems=tuple(found))
+
+
+def _verl_weights(
+    evidence: Evidence, bounds: list[Any], masks: Any
+) -> tuple[Evidence, list[Finding]]:
+    """Require both bounds for each sampled response, with no truncation of fractional steps."""
+    if all(side is None for side in bounds):
+        return evidence, []
+    complete = True
+    revisions = set[str]()
+    for side in bounds:
+        if not isinstance(side, (list, tuple)) or len(side) != len(masks):
+            complete = False
+            continue
+        for step, mask in zip(side, masks, strict=True):
+            if not any(mask):
+                continue
+            if _is_num(step) and _finite(step) and step == int(step) and step >= 0:
+                revisions.add(str(int(step)))
+            else:
+                complete = False
+    clash = _contradictions(evidence, revisions, set())
+    if not complete:
+        evidence = replace(evidence, rollout_revision=None)
+    elif len(revisions) == 1 and evidence.rollout_revision is None:
+        evidence = replace(evidence, rollout_revision=next(iter(revisions)))
+    return evidence, clash
 
 
 def route_id(routes: Iterable[Any], positions: Iterable[int]) -> str | None:
@@ -559,7 +667,8 @@ def from_slime(
     problems: list[Finding] = []
     revisions: set[str] = set()
     named: list[int] = []  # samples whose experts are part of the record
-    silent = False  # whether a response came without the version of its weights
+    silent = False  # any sampled segment whose version is unknown
+    stamped = False  # whether the job attempted to record versions at all
     recorded = any(sample.get("rollout_routed_experts") is not None for sample in produced)
     for sample, spot in zip(trained, pairs, strict=True):
         made, key = produced[spot], str(spot)
@@ -609,8 +718,18 @@ def from_slime(
             if moved:
                 reason = "the trainer received another rollout score than the engine recorded"
                 problems.append(_fail(reason, place(key, moved[0])))
-        versions = set(filter(None, map(_name, made.get("weight_versions") or ())))
-        silent |= any(marks) and not versions
+        recorded_steps = _plain(made.get("weight_versions"))
+        parts = () if recorded_steps is None else recorded_steps
+        if not isinstance(parts, (list, tuple)):
+            parts = (None,)  # a malformed stamp cannot vouch for a whole response
+        stamps = [
+            _name(x) if isinstance(x, (str, Integral)) and not isinstance(x, bool) else None
+            for x in parts
+        ]
+        versions = set(filter(None, stamps))
+        if any(marks):
+            stamped |= bool(parts)
+            silent |= not stamps or None in stamps
         if len(versions) > 1:
             spans = ", ".join(sorted(versions))
             problems.append(_unknown(f"one response spans weight versions {spans}", place(key)))
@@ -621,11 +740,11 @@ def from_slime(
     if not problems:
         derived = "pre_update_forward" if steps == {1} else "unknown"
         experts = [produced[spot] for spot in sorted(named)]
+        revision = evidence.rollout_revision or next(iter(revisions), None)
         evidence = replace(
             evidence,
             inputs_matched=evidence.inputs_matched is not False,
-            rollout_revision=evidence.rollout_revision
-            or (None if silent else next(iter(revisions), None)),
+            rollout_revision=None if silent and stamped else revision,
             source=derived if evidence.source == "unknown" else evidence.source,
             routes=evidence.routes
             or route_id(
