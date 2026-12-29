@@ -154,7 +154,7 @@ from rewardcheck import parity
 
 
 def save_case(trainer, batch, tq):
-    names = ["prompts", "responses", "response_mask", "rollout_log_probs", "old_log_probs"]
+    names = ["input_ids", "prompts", "responses", "response_mask", "rollout_log_probs", "old_log_probs"]
     keys = batch.keys[:: max(1, len(batch.keys) // 64)]  # spread over the whole batch
     data = tq.kv_batch_get(keys=keys, partition_id=batch.partition_id, select_fields=names)
     steps = {tag[name] for tag in batch.tags for name in ("min_global_steps", "max_global_steps")}
@@ -168,7 +168,7 @@ def save_case(trainer, batch, tq):
         source="bypass_copy" if copied else "frozen_recompute",
         inputs_matched=True,  # verl keeps one copy of the token IDs, both sides read it
         raw_t1_unfiltered=unfiltered and rollout.temperature == 1,
-        environment="8x H100, verl 8cbf2fe2, SGLang tp=2, Megatron tp=4",
+        environment="8x H100, bf16, model revision m1, verl 8cbf2fe2, SGLang tp=2, Megatron tp=4",
         run_id=uuid.uuid4().hex,
     )
     case = parity.from_verl(data, keys=keys, evidence=evidence)
@@ -180,7 +180,11 @@ def save_case(trainer, batch, tq):
 - `inputs_matched=True` is your statement. If your agent loop keeps the prompt and response IDs the engine reported, pass them as `engine_ids` to have them compared.
 - If the engine records the experts of a mixture-of-experts model, add `"routed_experts"` to `names`.
 
-Both sides divide by the temperature, so at another temperature declare `transform="temperature=0.8"`. By default verl asks vLLM for processed scores. Those are normalized again after top-p or top-k, while the trainer's are not. The two then differ by definition.
+Check the engine’s actual `logprobs_mode`. Declare `transform="temperature=0.8"` only if the stored scores and the trainer both applied exactly that temperature. Raw vLLM scores precede sampling transformations. Processed scores include them and are normalized again after top-p or top-k, while the trainer's are not. The two then differ by definition.
+
+If you already applied rejection sampling, set `after_correction=True` and pass the original response mask as `mask=`. Rejection alone can leave no weights or other marker. A repeated score can be a rejected token shared by multiple completions. Never rely on the padding heuristic to reconstruct a lost mask.
+
+`from_verl` cross-checks the trainer's `input_ids` against the split fields, including attended tool outputs. Record both weight bounds per generated answer. In slime, record a version for every generation segment. Partial records cannot establish a common revision.
 
 `from_verl` also reads a padded `DataProto`, a `TensorDict` or a plain dictionary with the same names. To test engine and trainer without training, [this patch](../patches/verl-capture.patch) adds an optional `--capture-dir` to verl's own `scripts/rollout_logprob_diff.py`. It also numbers the script's weight updates, so that a capture can name them.
 
@@ -256,7 +260,7 @@ The command line reads the same data from `prefill.json`, `prefill_again.json` a
 | `fix_prefill_scoring` | B is incomplete, or it contradicts A and C while they agree. Check that the prefill scored these tokens with the same weights, then the engine's prompt scoring. |
 | `stabilize_engine_then_repeat`, `stabilize_trainer_then_repeat` | This side moves between two passes. Pin the worker, batch and layout. If that is not enough, use deterministic kernels. |
 | `compare_score_definition_first_token_and_cache` | B agrees with the trainer. Look at the generation path: prefix cache, first token, recorded value. Compare a cold cache with a warm one, and one request with many at once. |
-| `check_weights_then_compare_layers_and_routing` | B agrees with A. **Check the weights on both sides first.** An engine that never received an update agrees with itself too. Then compare layers. |
+| `check_weights_then_compare_layers_and_routing` | B agrees with A. A clear temperature fit takes priority. Otherwise check the weights on both sides first. An engine that never received an update agrees with itself too. Then compare layers. |
 | `shrink_to_one_sample_and_recapture` | Both gaps are large. Reduce the case to one response. |
 
 ### Compare layers
@@ -267,7 +271,7 @@ Dump a few layers of one failing response on both sides for [SGLang's comparator
 print(parity.read_layers("runs/probe/layers.jsonl", names=["mlp_output"], layers=range(4)))
 ```
 
-It names the earliest compared tensor that differs. Tensors that were skipped or missing are listed, because the real start may be among them. A report that was cut short is **UNKNOWN**. An error can shrink in later layers, so a match further down proves nothing about earlier ones.
+It names the first comparison that failed its tolerance. It reports discrete expert ID changes separately, even when the comparator accepts them. Tensors that were skipped or missing are listed, because the real start may be among them. A report that was cut short is **UNKNOWN**. An error can shrink in later layers, so a match further down proves nothing about earlier ones.
 
 - The tensor at input position `p` scores the token at `p + 1`. Line both dumps up by input position.
 - Compare one side with a second pass of itself first. That shows how large a difference means nothing.
@@ -275,7 +279,7 @@ It names the earliest compared tensor that differs. Tensors that were skipped or
 
 ## Test a fix before you adopt it
 
-Mixture-of-experts models can route a token to different experts on each side. Routing replay (R3) lets the trainer reuse the engine's choice. RewardCheck certifies that option only when all of this holds.
+**Experimental.** Mixture-of-experts models can route a token to different experts on each side. Routing replay (R3) lets the trainer reuse the engine's choice. RewardCheck certifies that option only when all of this holds.
 
 1. The same responses fail without replay, pass with it and **fail again** once it is off, by more than the runs differ among themselves.
 2. New short and long prompts at the production batch size stay within the limits, and their gaps are no wider than without replay. When only a few responses are wider, the verdict stays **UNKNOWN** until you test new prompts.
@@ -317,7 +321,7 @@ Run the steps with your own launcher. Each one gets a directory `runs/step17/tri
 | `after_update` | A capture after one optimizer step and weight transfer | `update_finite`, `weights_changed`, `loss_inputs` |
 | `performance` | | `tokens_per_s` with `original` and `recipe`, `equal_work`, `peak_gib`, `options`, `environment` |
 
-Write captures with `parity.save`. A run counts only if all of this holds.
+Write captures with `parity.save`, including the original prompt and response IDs. Public copies cannot certify a replay. Original controls may exceed numerical limits, but missing inputs, invalid scores, unexplained masks and other measurement errors block certification. A run counts only if all of this holds.
 
 - It lists the options it ran with, and they equal those in `plan.json`. The name of a run, its records, its evaluation, its data files, seeds and length and the checkpoint it starts from may differ.
 - It has a `run_id` of its own, and the `environment` and the weight revision of the case. All runs start from one checkpoint.
