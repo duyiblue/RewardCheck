@@ -88,6 +88,7 @@ Different weights, other input tokens or another definition of the score all loo
 | `source` | `"frozen_recompute"` for a separate pass with the old weights, `"pre_update_forward"` for a training forward before the first optimizer step. `"bypass_copy"` and `"live_forward"` cannot stand in for C, and neither can the `ref_log_probs` of a reference model. |
 | `inputs_matched` | `True` once the token IDs of prompt and response were compared. Pass `engine_ids` to have RewardCheck compare them. |
 | `raw_t1_unfiltered` | `True` for temperature 1 without top-p, top-k, penalties or dropout. |
+| `selected` | Set `True` for responses retained by reward, rejection or another outcome filter. This skips the mean-ratio diagnostic. Score limits and direct contradictions still apply to the retained tokens. |
 | `transform` | Instead of raw scores, what both sides applied, such as `"temperature=0.8"`. |
 | `environment` | Devices, precision, commits and parallel layout. Limits only apply where they were measured. |
 | `synchronous` | `True` if the job promises equal weights. Different revisions are then a FAIL instead of UNKNOWN. |
@@ -104,11 +105,12 @@ job = ["rollout.top_p=0.95", "rollout.n=1"]  # listed the same way, overrides or
 parity.save(case, "runs/probe1", framework="verl", options=run, job_options=job)
 ```
 
-Three findings do not wait for the weight revisions, because no other weights explain them.
+Two findings can point to a problem even without weight revisions.
 
 - The two sides hold different tokens, lengths or masks.
 - The trainer's scores fit the neighboring token or another response far better than chance allows. The report names the response.
-- The mean of `exp(C - A)` is above one. Tokens drawn from the recorded scores average to one for any trainer that has not learned from these tokens yet. This finding needs `source` and the sampling options.
+
+The empirical mean of `exp(C - A)` is a diagnostic. Even for an independent trainer, its conditional expectation equals the trainer’s probability mass on the sampling support only if A represents the actual sampling distribution. Rare outcomes, rounding, filtering and outcome selection can move the sample mean. Ratios are capped at `exp(20)` for this diagnostic. A mean shift alone gives **UNKNOWN** and a suggested follow-up. It cannot identify an exact excluded mass or override missing evidence.
 
 ## Set the limits
 

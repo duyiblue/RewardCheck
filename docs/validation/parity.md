@@ -11,7 +11,7 @@ Does the [parity check](../parity.md) find real defects, and does it leave sound
 | [Injected faults](#injected-faults) | A trained mixture-of-experts model with 5M parameters | 24 of 24 sound runs pass, 40 of 42 faulty ones fail |
 | [Numerical stress](#numerical-stress) | 4,500 simulated batches | No false alarm in 660 healthy batches of 1,024 tokens or more |
 
-These are results of the current code. It was improved after each blind run below, and the blind numbers are lower. Gaps are differences between two log probabilities. *p99* is the gap that 99% of the tokens stay within.
+These are archived measurements from [714f397](https://github.com/tomtommyyuan/RewardCheck/tree/714f397). Subsequent checks treat a mean shift alone as UNKNOWN and retain the suggested next measurement. The live, injected and stress counts below use the earlier rule. The historical captures remain regression fixtures. It was improved after each blind run below, and the blind numbers are lower. Gaps are differences between two log probabilities. *p99* is the gap that 99% of the tokens stay within.
 
 ## Real bugs
 
@@ -19,7 +19,7 @@ Three agents searched the history of ten projects for fixes to log probability b
 
 The check and its limits, p99 0.15 and 5% of tokens beyond a factor of two, were frozen and hashed first. The verdicts were stored before the labels were opened. After each group the code was improved, so only the first look at a group counts as blind. The scripts run one or a few prompts, so one prompt and four tokens are enough for a verdict here. The defaults ask for 8 and 256.
 
-| Group | Captures | Blind | Blind, equal weights declared | Current code, equal weights declared |
+| Group | Captures | Blind | Blind, equal weights declared | Archived code, equal weights declared |
 |---|---:|---|---|---|
 | TRL, NeMo RL, AReaL, OpenRLHF, Megatron-LM | 48 | 31 as labeled, 16 undecided, 1 other | weights were recorded | 48 as labeled |
 | verl, slime, Miles | 50 | 11 as labeled, 39 undecided | 48 as labeled, 1 undecided, **1 fault passed** | 49 as labeled, 1 undecided |

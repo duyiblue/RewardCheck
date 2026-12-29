@@ -312,7 +312,7 @@ def verify_r3(
         if (evidence.rollout_revision != home.rollout_revision) != updated:
             when = "from before the update" if updated else f"{evidence.rollout_revision}"
             say("UNKNOWN", name, f"captured with the weights {when}")
-        for promise in ("raw_t1_unfiltered", "transform", "bitwise"):
+        for promise in ("raw_t1_unfiltered", "transform", "bitwise", "selected"):
             if (now := getattr(evidence, promise)) != (then := getattr(home, promise)):
                 say("UNKNOWN", name, f"declares {promise}={now}, the case {promise}={then}")
         if count := _reused(run, known):

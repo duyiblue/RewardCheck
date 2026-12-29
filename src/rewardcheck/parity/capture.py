@@ -66,11 +66,12 @@ class Evidence:
     routes: str | None = None  # identity of the recorded expert choices, see route_id
     run_id: str | None = None  # one execution
     transform: str | None = None  # not raw, but both sides applied this, "temperature=0.8" say
+    selected: bool | None = None  # retained by reward, rejection or another outcome filter
 
     def __post_init__(self) -> None:
         if self.source not in SOURCES:
             raise ValueError(f"source must be one of {', '.join(SOURCES)}")
-        for name in ("inputs_matched", "raw_t1_unfiltered", "synchronous", "bitwise"):
+        for name in ("inputs_matched", "raw_t1_unfiltered", "synchronous", "bitwise", "selected"):
             if not isinstance(getattr(self, name), (bool, type(None))):
                 raise TypeError(f"{name} must be True, False or None")
         for name in _NAMES.split():

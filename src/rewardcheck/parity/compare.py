@@ -530,17 +530,17 @@ def _second_opinion(
         # A few later scores cannot fail a run, but they can keep it from passing.
         face = gate and replace(gate, min_tokens=1, min_prompts=1)
         result = _compare(replace(trace, rows=tuple(rows), evidence=evidence), face)
-        if result.status != "FAIL":
+        if result.status != "FAIL" and not any(f.check == "parity_mean" for f in result.findings):
             continue
         whole = result.metrics["all tokens"]
         reason = f"{text}: p99 {whole.p99:.3g}, largest {whole.largest:.3g} at {result.worst}"
-        broken = next(f.reason for f in result.findings if f.status == "FAIL")
+        broken = next(f.reason for f in result.findings if f.status == result.status)
         if lead := result.note if result.first else broken:
             reason += f"; {lead}".replace("trainer", "prefill") if name == "A/B" else ""
         few = gate is not None and whole.tokens < gate.min_tokens
         reason += f", on {whole.tokens} tokens only" if few else ""
         where = next((place(key, t) for key, t in result.first.items()), result.worst)
-        status = "FAIL" if name == "A/B" and not few else "UNKNOWN"
+        status = "FAIL" if name == "A/B" and not few and result.status == "FAIL" else "UNKNOWN"
         check_name = "parity_prefill" if name == "A/B" else "parity_repeat"
         found.append((Finding(status, check_name, where, reason=reason), probe))
     return found
@@ -596,8 +596,11 @@ def check(
     differs, metrics = job_differs(trace), dict(result.metrics)
     if earlier and metrics and earlier.metrics:
         metrics["before the update"] = earlier.metrics["all tokens"]
+    selected = (
+        "selected responses only; mean-ratio diagnostic skipped" if trace.evidence.selected else ""
+    )
     return replace(
-        result, note=_joined(result.note, _longer(trace, gate), untested(differs)),
+        result, note=_joined(result.note, _longer(trace, gate), untested(differs), selected),
         metrics=metrics, evidence=trace.evidence, job_differs=differs,
         responses=_responses(trace, gate) if metrics else {},
     )  # fmt: skip
@@ -711,11 +714,11 @@ def _compare(
     astray, i = misplaced(rows, spots, gaps, not doubts)
     wrong = Finding("FAIL", "parity_alignment", place(rows[i].key), reason=astray)
     if gate is None or doubts:
-        # Missing evidence never excuses what no weights could produce.
-        mean, reason, cause = balance(gaps, ())
-        if mean > 1 and reason and not blank and _independent(trace.evidence):
-            findings.append(Finding("FAIL", "parity_mean", "", 1.0, mean, reason))
-            probes.insert(0, cause)
+        # A finite batch can have a high mean even when every token was sampled correctly.
+        if not blank and _independent(trace.evidence) and not trace.evidence.selected:
+            mean, reason, _ = balance(gaps, ())
+            if mean > 1 and reason:
+                findings.append(Finding("UNKNOWN", "parity_mean", "", 1.0, mean, reason))
         third = [x for x in _second_opinion(trace, pairs, gate) if x[0].status == "FAIL"]
         findings += [finding for finding, _ in third]
         probes[0:0] = [probe for f, probe in (*third, *unusable) if f.status == "FAIL"]
@@ -729,11 +732,12 @@ def _compare(
 
     verdict = _judge(rows, spots, gaps, groups, metrics, gate)
     local = any(f.check in ("parity_slice", "parity_stretch") for f in verdict.findings)
-    mean, reason, cause = balance(gaps, verdict.hits if local else ())
-    if reason:
-        reason = f"mean ratio of the sampled tokens: {reason}"
-        findings.append(Finding("FAIL", "parity_mean", "", 1.0, mean, reason))
-    # Too small to break a limit, too regular to be noise.
+    reason = cause = ""
+    if not trace.evidence.selected:
+        mean, reason, cause = balance(gaps, verdict.hits if local else ())
+        if reason:
+            findings.append(Finding("UNKNOWN", "parity_mean", "", 1.0, mean, reason))
+    # A shift alone warrants investigation. Only independent violations can make it fail.
     if not verdict.findings and (astray or reason):
         findings += [wrong] if astray else []
         probe, note = (*probes, ALIGN if astray else cause)[0], _joined(unread, aside)

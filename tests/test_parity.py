@@ -179,7 +179,7 @@ def test_newer_weights_are_not_taken_for_a_misplaced_row():
     assert result.status == "UNKNOWN", result
     same = replace(EVIDENCE, actor_revision=None)  # a frozen pass cannot have learned from them
     result = parity.check(trace(a, learned, ids, prompts, evidence=same), gate=GATE)
-    assert result.status == "FAIL" and "not drawn from the scores" in str(result), result
+    assert result.status == "UNKNOWN" and "unusually high ratios" in str(result), result
 
 
 def test_limits_are_needed_and_only_apply_where_they_were_taken():
@@ -386,7 +386,7 @@ def test_a_filter_too_mild_for_any_limit_shows_in_the_mean_ratio():
         for row, mass in zip(c, kept, strict=True)
     ]
     result = check(cut, c, ids, prompts)
-    assert result.status == "FAIL" and names(result) == {"parity_mean"} and not result.first
+    assert result.status == "UNKNOWN" and names(result) == {"parity_mean"} and not result.first
     assert result.next_probe == "recapture_raw_scores_at_temperature_1"
     ratios = [
         math.exp(y - x)
@@ -396,13 +396,13 @@ def test_a_filter_too_mild_for_any_limit_shows_in_the_mean_ratio():
     mean = sum(ratios) / len(ratios)
     (found,) = [f for f in result.findings if f.check == "parity_mean"]
     assert found.expected == 1.0 and found.observed == pytest.approx(mean)
-    assert f"gives {1 - mean:.1%} to tokens the engine could not pick" in found.reason
+    assert "top-p" in found.reason and "selection" in found.reason
     wild = [list(row) for row in c]
     wild[2][5] = cut[2][5] - 3  # one odd token does not hide what all the others show
-    assert "tokens the engine could not pick" in str(check(cut, wild, ids, prompts))
+    assert "a low ratio" in str(check(cut, wild, ids, prompts))
     # The other way round the engine sampled freely and recorded something else.
     result = check([[x - 0.1 for x in row] for row in a], c, ids, prompts)
-    assert names(result) == {"parity_mean"} and "not drawn from the scores" in str(result)
+    assert names(result) == {"parity_mean"} and "unusually high ratios" in str(result)
     assert result.next_probe == "compare_score_definition_first_token_and_cache"
     # Other weights move single tokens far and leave the mean where it was.
     result = check(*mismatch(a, c), ids, prompts)
@@ -429,8 +429,9 @@ def test_a_filter_is_named_however_strong_it_is(keep):
             ours.append(math.log(p / sum(odds[:kept])))
             theirs.append(math.log(p) + rng.gauss(0, 0.005))
     result = check(a, c)
-    assert result.status == "FAIL" and result.next_probe == "recapture_raw_scores_at_temperature_1"
-    assert "tokens the engine could not pick, as with top-p" in str(result), result
+    assert result.status == ("UNKNOWN" if keep == 0.9 else "FAIL")
+    assert result.next_probe == "recapture_raw_scores_at_temperature_1"
+    assert "top-p" in str(result) and "selection" in str(result), result
     assert not result.note, result  # nor does a temperature explain it
     ids = [[7] * len(row) for row in a]  # the engine's prefill knows no filter
     raw = check(a, c, ids, prefill=b_of(c, ids))
@@ -1266,27 +1267,24 @@ def test_what_no_weights_can_produce_fails_without_a_revision():
     assert result.status == "UNKNOWN", result
 
 
-def test_a_mean_ratio_above_one_needs_no_revision():
+def test_an_unusual_mean_cannot_override_missing_evidence():
     """Tokens drawn at random, scored by an engine that recorded something else."""
     rng = random.Random(5)
     c = [[-rng.expovariate(1.0) for _ in range(200)] for _ in range(8)]
     a = [[x - 0.4 for x in row] for row in c]
-    for change, status in (({}, "FAIL"), ({"raw_t1_unfiltered": None}, "UNKNOWN")):
-        evidence = replace(EVIDENCE, rollout_revision=None, **change)
+    for raw in (True, None):
+        evidence = replace(EVIDENCE, rollout_revision=None, raw_t1_unfiltered=raw)
         result = parity.check(trace(a, c, evidence=evidence), gate=GATE)
-        assert result.status == status, result
-        assert ("parity_mean expected=1 " in str(result)) == (status == "FAIL")
-    evidence = replace(EVIDENCE, rollout_revision=None)
-    result = parity.check(trace(a, c, evidence=evidence), gate=GATE)
-    assert result.next_probe == "compare_score_definition_first_token_and_cache"
+        assert result.status == "UNKNOWN" and result.next_probe == "record_weight_revisions"
+        assert ("parity_mean expected=1 " in str(result)) == bool(raw)
 
 
-def test_a_token_the_engine_all_but_ruled_out_was_not_drawn_from_it():
+def test_an_extremely_rare_token_needs_confirmation():
     a, c, ids, prompts = scores(responses=128)
     assert check(a, c, ids, prompts).ok
     a[7][20] = -100.0  # one of 7,775 tokens, far inside every limit
     result = check(a, c, ids, prompts)
-    assert result.status == "FAIL" and names(result) == {"parity_mean"}, result
+    assert result.status == "UNKNOWN" and names(result) == {"parity_mean"}, result
     assert result.worst == "sample=7 response_token=20"
 
 
@@ -1384,3 +1382,28 @@ def test_two_rejected_copies_of_one_token_are_not_padding():
     assert check(a, c, ids, prompts, gate=limits).status == "FAIL"
     hidden = check(a, c, ids, prompts, gate=limits, mask=kept)
     assert hidden.status == "UNKNOWN" and "pass the mask from before" in str(hidden)
+
+
+def test_rare_unseen_tail_can_shift_the_mean_of_two_legitimate_policies():
+    # A possible all-zero sample from two full-support Bernoulli policies. Its
+    # probability under the engine is (.993 * .994) ** 128, about 19 percent.
+    a = [[math.log(x) for x in (0.993, 0.994) * 16]] * 8
+    c = [[math.log(x) for x in (0.999, 0.9995) * 16]] * 8
+    case = trace(a, c, evidence=replace(EVIDENCE, rollout_revision=None, actor_revision=None))
+    result = parity.check(case)
+    assert "parity_mean" in names(result) and result.status == "UNKNOWN"
+    assert result.next_probe == "record_weight_revisions"
+
+
+def test_outcome_selected_responses_do_not_support_a_mean_ratio_test():
+    a, _, ids, prompts = scores()
+    c = [[x - 0.02 for x in row] for row in a]
+    assert check(a, c, ids, prompts).status == "UNKNOWN"
+    case = trace(a, c, ids, prompts, evidence=replace(EVIDENCE, selected=True))
+    result = parity.check(case, gate=GATE)
+    assert result.ok and "selected responses only" in result.note
+    assert "parity_mean" not in names(result)
+    # Selection does not waive any numerical bound or sampling mismatch.
+    c[0] = [x - 2 for x in a[0]]
+    selected = trace(a, c, ids, prompts, evidence=case.evidence)
+    assert parity.check(selected, gate=GATE).status == "FAIL"
