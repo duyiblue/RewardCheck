@@ -74,6 +74,10 @@ class Evidence:
         for name in ("inputs_matched", "raw_t1_unfiltered", "synchronous", "bitwise", "selected"):
             if not isinstance(getattr(self, name), (bool, type(None))):
                 raise TypeError(f"{name} must be True, False or None")
+        if self.updates is not None:
+            if isinstance(self.updates, bool) or not isinstance(self.updates, Integral):
+                raise TypeError("updates must be a whole number or None")
+            object.__setattr__(self, "updates", int(self.updates))
         for name in _NAMES.split():
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (str, Integral, type(None))):
@@ -340,6 +344,7 @@ def from_arrays(
     """
     evidence = evidence or Evidence()
     given = {"responses": responses, "prompts": prompts, "engine_ids": engine_ids, "mask": mask}
+    given["lengths"] = lengths
     plain = {name: _plain(value) for name, value in given.items() if value is not None}
     columns = {"rollout_log_probs": _split(rollout), "old_log_probs": _split(actor)}
     count = len(columns["old_log_probs"])
@@ -366,9 +371,9 @@ def from_arrays(
             problems.append(Finding("UNKNOWN", "parity_sampling", reason=reason))
     compared = True
     for i, key in enumerate(names):
-        tokens, context, engine = (
+        tokens, context, engine, length = (
             plain[name][i] if name in plain else None
-            for name in ("responses", "prompts", "engine_ids")
+            for name in ("responses", "prompts", "engine_ids", "lengths")
         )
         scores = {name: column[i] for name, column in columns.items()}
         if "mask" in plain:
@@ -376,7 +381,8 @@ def from_arrays(
         else:
             marks = next((x for x in (tokens, *scores.values()) if x is not None), ())
             marks = [1] * len(marks)
-        length, bucket = lengths[i] if lengths else None, named.get(key, "")
+        length = int(length) if isinstance(length, Integral) else length
+        bucket = named.get(key, "")
         row, found = _row(key, scores, marks, tokens, context, length, bucket, "mask" in plain)
         rows += [row] if row else []
         problems += found

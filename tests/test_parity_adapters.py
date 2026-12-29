@@ -538,11 +538,48 @@ def test_sglang_requests_and_replies():
             parity.sglang_requests(trace(a, c, *known))
 
 
+def test_prompt_lengths_and_updates_are_plain_integers_before_checking():
+    class Count(int):
+        pass
+
+    lengths = Tensor([Count(0), Count(7)], dtype="int64")
+    case = trace(
+        [[-1], [-2]],
+        [[-1.01], [-1.99]],
+        lengths=lengths,
+        evidence=replace(EVIDENCE, updates=Count(1)),
+    )
+    assert [r.prompt for r in case.rows] == [0, 7]
+    assert all(type(r.prompt) is int for r in case.rows)
+    assert type(case.evidence.updates) is int
+    assert parity.check(case, gate=replace(GATE, min_tokens=2)).ok
+
+
+@pytest.mark.trl
+def test_numpy_integer_metadata_survives_check_and_save(tmp_path):
+    import numpy as np
+
+    a, c, *_ = scores(responses=2, tokens=80)
+    expected = trace(a, c, lengths=[0, 7], evidence=replace(EVIDENCE, updates=3))
+    plain = parity.check(expected, gate=GATE)
+    assert plain.ok
+    sizes = np.array([0, 7], dtype=np.int64)
+    for lengths in (sizes, list(sizes), np.array(list(sizes), dtype=object)):
+        case = trace(a, c, lengths=lengths, evidence=replace(EVIDENCE, updates=np.int64(3)))
+        assert parity.check(case, gate=GATE)._inputs == plain._inputs
+        assert type(case.evidence.updates) is int
+        assert all(type(r.prompt) is int for r in case.rows)
+        saved = parity.save(case, tmp_path)
+        assert parity.check(parity.load(saved), gate=GATE)._inputs == plain._inputs
+
+
 def test_wrong_kinds_of_evidence_are_refused():
     with pytest.raises(ValueError, match="source"):
         parity.Evidence(source="trust me")
     with pytest.raises(TypeError, match="inputs_matched"):
         parity.Evidence(inputs_matched="yes")
+    with pytest.raises(TypeError, match="updates"):
+        parity.Evidence(updates=True)
 
 
 def test_shapes_that_do_not_fit():
@@ -555,6 +592,7 @@ def test_shapes_that_do_not_fit():
         return reasons(result)
 
     assert "different sample counts" in text(rollout=a[:2])
+    assert "different sample counts" in text(lengths=[2, 3])
     assert "exact 0/1" in text(mask=[[0.5] * len(row) for row in ids])
     assert "covers" in text(mask=[[1] * 3 for _ in ids])
     assert "rollout_log_probs for" in text(rollout=[row[:-1] for row in a])
