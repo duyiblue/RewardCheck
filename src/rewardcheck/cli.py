@@ -13,6 +13,7 @@ from typing import NoReturn
 
 from . import parity
 from .parity.compare import PROMPTS
+from .parity.demo import demo
 from .parity.recipe import KINDS, bind_inputs, bound_before, check_saved
 from .parity.storage import rescored
 from .parity.trials import clear
@@ -40,6 +41,8 @@ def _parser() -> argparse.ArgumentParser:
         action.set_defaults(action=name)
         return action
 
+    replay = add("demo", "replay one sampling mismatch offline, no trainer or files needed")
+    replay.epilog = "0 reproduces both expected results, 3 indicates a replay error"
     one = add("check", "judge a case and write report.json next to it")
     one.add_argument("run", type=Path, help="directory written by parity.save")
     one.add_argument("--baseline", type=Path, help="limits written by the baseline action")
@@ -173,7 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     actions = {"check": _check, "baseline": _baseline, "plan": _plan, "verify": _verify}
     actions["share"] = _share
     try:
-        return actions[args.action](args)
+        return demo() if args.action == "demo" else actions[args.action](args)
     except Exception as error:  # noqa: BLE001 - raising ends in 1, which means a contradiction
         if debugging():
             traceback.print_exc()

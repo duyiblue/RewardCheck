@@ -329,3 +329,15 @@ def test_a_single_rare_change_can_have_its_own_limit(tmp_path):
     result = json.loads((tmp_path / "report.json").read_text())
     assert result["gate"]["max_gap"] == 1 and result["first"] == {"s0": 31}
     assert result["coverage"]["scores"] == "FAIL"
+
+
+def test_offline_demo_replays_a_real_sampling_mismatch(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["parity", "demo"]) == 0
+    text = capsys.readouterr().out
+    assert "96 tokens" in text and "response_token=4" in text
+    assert "scores=PASS sampling=UNKNOWN correction=NOT_CHECKED" in text
+    assert "scores=PASS sampling=FAIL correction=NOT_CHECKED" in text
+    assert all(prob in text for prob in ("0.04142%", "0.04140%", "0.00440%"))
+    assert "recapture_raw_scores_at_temperature_1" in text
+    assert not list(tmp_path.iterdir())
