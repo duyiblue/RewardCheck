@@ -382,9 +382,9 @@ Token IDs spell the text of your job. `save` keeps them apart in `tokens.json`, 
 rewardcheck parity share runs/step17 --output shared/step17
 ```
 
-The copy holds scores, masks, positions and evidence. Samples, prompts and buckets get names such as `s0`, `p0` and `b0`. It leaves out every token ID, every field that is not listed here and the options, which can contain keys and paths. Of the options it only says how many differ from those of the job. It gives the same verdict and the same next step. A score that is a whole number above zero may be a token ID in the wrong place, and `share` refuses it. Where nothing was sampled, such a value is padding and is dropped.
+The copy holds scores, masks, positions and evidence. Samples, prompts and buckets get names such as `s0`, `p0` and `b0`. At each response position, `token_groups` labels equal tokens across rows for the swap check. Labels start over at each position. This exposes equality at a position, so inspect the copy before sending it. Problem text is replaced by a generic message and anonymous positions. It leaves out every token ID, every field that is not listed here and the options, which can contain keys and paths. Of the options it only says how many differ from those of the job. It gives the same verdict and the same next step. A score that is a whole number above zero may be a token ID in the wrong place, and `share` refuses it. Where nothing was sampled, such a value is padding and is dropped.
 
-These fields are copied as you wrote them, so read them first: `origin`, the text of `problems`, `environment`, `run_id` and the other names in `evidence`, and `framework`, `framework_commit`, `engine`, `engine_commit`, `device`, `precision`, `parallel`, `moe`, `dense_layers`, `weight_receipt`, `split` and `baseline` if you passed them to `save`.
+These fields are copied as you wrote them, so read them first: `origin`, `environment`, `run_id` and the other names in `evidence`, and `framework`, `framework_commit`, `engine`, `engine_commit`, `device`, `precision`, `parallel`, `moe`, `dense_layers`, `weight_receipt`, `split` and `baseline` if you passed them to `save`.
 
 ### The file format
 
@@ -403,7 +403,7 @@ A trainer can write a case without RewardCheck, as the [verl patch](../patches/v
 }
 ```
 
-`prompt` counts the prompt tokens. `prefix` names the prompt, so responses to the same prompt share it, and so do the turns of one conversation. RewardCheck names the prompts itself where `tokens.json` is present. Write a score that is not finite as `"nan"` or `"-inf"`. A sample can also hold the [`processed`](#another-trainer) scores. `corrected_mask`, `weights` and `advantages` are kept for readers and not judged, `save` takes them as `per_token={"weights": weights}`. Each has one number per response token. `tokens.json` lists `key`, `context` with the prompt's token IDs and `tokens` with those of the response, one entry per sample in the same order.
+`prompt` counts the prompt tokens. `prefix` names the prompt, so responses to the same prompt share it, and so do the turns of one conversation. RewardCheck names the prompts itself where `tokens.json` is present. Write a score that is not finite as `"nan"` or `"-inf"`. Every sample must include separate `rollout` and `actor` arrays. A sample can also hold the [`processed`](#another-trainer) scores. `corrected_mask`, `weights` and `advantages` are kept for readers and not judged, `save` takes them as `per_token={"weights": weights}`. Each has one number per response token. `tokens.json` lists `key`, `context` with the prompt's token IDs and `tokens` with those of the response, one entry per sample in the same order.
 
 `prefill.json` holds one `[score, token ID]` pair per response token under the name of each sample. In a shared copy the ID is `null` for the token that was sampled and `-1` for any other.
 

@@ -313,6 +313,8 @@ def _theirs(mine: Row, other: Row, level: float, t: int) -> float | None:
         return None
     if mine.tokens is not None and other.tokens is not None:
         return None if mine.tokens[t] == other.tokens[t] else other.rollout[t]
+    if mine.token_groups is not None and other.token_groups is not None:
+        return None if mine.token_groups[t] == other.token_groups[t] else other.rollout[t]
     return None if abs(mine.actor[t] - other.actor[t]) <= 2 * level else other.rollout[t]
 
 

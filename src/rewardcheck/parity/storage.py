@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -92,16 +93,27 @@ def _manifest(
             "rollout": [*map(_number, row.rollout, row.mask)],
             "actor": [*map(_number, row.actor, row.mask)],
             **({"processed": [*map(_number, row.processed, row.mask)]} if row.processed else {}),
+            **({"token_groups": row.token_groups} if row.token_groups is not None else {}),
             **{n: [_number(x) if _is_num(x) else None for x in v[i]] for n, v in columns.items()},
         }
         for i, row in enumerate(trace.rows)
     ]
     names = {place(row.key): f"sample=s{i}" for i, row in enumerate(trace.rows)}
     problems = []
-    for finding in trace.problems:  # positions name samples too
-        head, _, tail = finding.position.partition(" ")
-        head = names.get(head, "sample=?" if head else "")
-        problems.append(asdict(replace(finding, position=f"{head} {tail}".strip())))
+    for finding in trace.problems:
+        # Sample names may contain whitespace, newlines and strings resembling coordinates.
+        position = finding.position
+        if position and position not in names:
+            head, _, tail = position.rpartition(" ")
+            where = names.get(head, "sample=?")
+            position = (
+                f"{where} {tail}"
+                if re.fullmatch(r"(prompt|response)_token=[0-9]+", tail)
+                else where
+            )
+        else:
+            position = names.get(position, "")
+        problems.append(asdict(replace(finding, position=position)))
     return {
         "format": FORMAT,
         "origin": trace.origin,
@@ -134,14 +146,29 @@ def load(path: str | Path) -> Trace:
     rows, problems = [], [Finding(**finding) for finding in data["problems"]]
     for i, sample in enumerate(data["samples"]):
         text = local[i] if local else {"context": None, "tokens": None}
-        held = [name for name in COLUMNS if name in sample]
-        scores = {name: [float(x) for x in sample[name]] for name in held}
+        scores = {}
+        for name in COLUMNS:
+            if name == "processed" and name not in sample:
+                continue
+            if name not in sample or not isinstance(sample[name], list):
+                raise ValueError(f"sample {i} needs a list of {name} scores")
+            scores[name] = [_parsed(x) for x in sample[name]]
         row, found = _row(
             str(sample["key"]), scores, sample["mask"], text["tokens"], text["context"],
             sample["prompt"], sample["bucket"],
         )  # fmt: skip
         problems += found
-        rows += [replace(row, prefix=sample["prefix"])] if row else []
+        groups = sample.get("token_groups")
+        if groups is not None:
+            if (
+                not isinstance(groups, list)
+                or len(groups) != len(sample["mask"])
+                or any(type(x) is not int or not 0 <= x < len(data["samples"]) for x in groups)
+            ):
+                raise ValueError(f"sample {i} has invalid anonymous token groups")
+            groups = tuple(groups)
+        if row:
+            rows.append(replace(row, prefix=sample["prefix"], token_groups=groups))
     if len({row.key for row in rows}) != len(rows):
         problems.append(_unknown("sample IDs repeat, use one per response"))
     # Where the prompts are at hand their names follow from them, not from the file.
@@ -175,9 +202,24 @@ def share(run: str | Path, directory: str | Path) -> Path:
     if root.exists() and any(root.iterdir()):
         raise ValueError(f"{root.name} is not empty, so it may hold token IDs already")
     prompts, buckets = dict[str, str](), dict[str, str]()
+    # Swap detection skips equal tokens. Assign anonymous labels independently at each
+    # offset so equal tokens at different offsets cannot be linked through a vocabulary.
+    groups: dict[int, dict[int, int]] = {}
+
+    def anonymous(row: Row) -> tuple[int, ...] | None:
+        values = row.tokens if row.tokens is not None else row.token_groups
+        if values is None:
+            return None
+        labels = []
+        for t, token in enumerate(values):
+            column = groups.setdefault(t, {})
+            labels.append(column.setdefault(token, len(column)))
+        return tuple(labels)
+
     rows = tuple(
         replace(
             row,
+            token_groups=anonymous(row),
             prefix=row.prefix and prompts.setdefault(row.prefix, f"p{len(prompts)}"),
             bucket=row.bucket and buckets.setdefault(row.bucket, f"b{len(buckets)}"),
         )
@@ -192,7 +234,17 @@ def share(run: str | Path, directory: str | Path) -> Path:
         for name in PER_TOKEN
         if any(name in sample for sample in samples)
     }
-    files = {"manifest": _manifest(replace(case, rows=rows), context, extra)}
+    # Problem text can contain arbitrary IDs (including older, partially redacted positions).
+    safe = tuple(
+        Finding(
+            f.status if f.status in ("UNKNOWN", "FAIL", "ERROR") else "UNKNOWN",
+            "parity_input",
+            f.position,
+            reason="see the private capture",
+        )
+        for f in case.problems
+    )
+    files = {"manifest": _manifest(replace(case, rows=rows, problems=safe), context, extra)}
     columns = [own[side] for own in files["manifest"]["samples"] for side in COLUMNS if side in own]
     at = {row.key: i for i, row in enumerate(rows)}
     for name, given in rescored(source if source.is_dir() else source.parent).items():

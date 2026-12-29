@@ -105,6 +105,7 @@ class Row:
     prefix: str = ""  # anonymous name of the prompt, shared by all turns that go on from it
     bucket: str = ""
     processed: tuple[float, ...] | None = None  # A after temperature and filters, as it was drawn
+    token_groups: tuple[int, ...] | None = None  # same-position equality in shared cases only
 
 
 @dataclass(frozen=True)

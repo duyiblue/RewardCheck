@@ -841,7 +841,7 @@ def test_a_shared_copy_holds_only_what_it_lists(tmp_path):
     assert [s["bucket"] for s in shared["samples"]] == ["b0", "b0", "b1", "b1"]
     assert [s["prefix"] for s in shared["samples"]] == ["p0", "p1", "p2", "p3"]
     kept = {"key", "prefix", "prompt", "bucket", "mask", "rollout", "actor", "weights"}
-    assert all(sample.keys() == kept for sample in shared["samples"])
+    assert all(sample.keys() == kept | {"token_groups"} for sample in shared["samples"])
     assert shared["samples"][2]["weights"] == manifest["samples"][2]["weights"]
     assert set(json.loads((copy / "actor_again.json").read_text())["s1"]) == {None}
     # Without the tokens a name written into the file is all there is, and it stays behind too.
