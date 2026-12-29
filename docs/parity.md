@@ -306,6 +306,8 @@ A layer without any recorded expert could be a dense one or a gap in the record.
 
 slime records the experts only while replay is on. Run it once with `--use-rollout-routing-replay --debug-rollout-only` to store them, then [train on that dump](#slime) without the option. That second run is the case to save, and `r3_control` repeats it.
 
+A plan inherits the pre-update case from `check --before`. To specify it directly, pass `plan --before runs/start` or `Plan.save(path, case, before="runs/start")`. Version 2 records paths relative to the plan and checks the manifest, token files, repeat scores, earlier case and limits for changes. After adding a measurement, or when migrating an old report or plan, rerun `check` and `plan`. Move the entire experiment together to preserve relative paths.
+
 `plan.json` is a list for people to read. It names the samples and the options of each step and holds no commands. The limits in it are fixed before the first run. If the case or the file changes, `verify` refuses it, so plan again. **RewardCheck starts no process and the default budget is zero.**
 
 ### Store the runs
@@ -377,7 +379,7 @@ report = parity.check_correction(case, weights=weights, cap=2.0, mask=mask, keep
 
 A pass means the rule was applied as declared. The two sides still disagree. The report names the responses that were reweighted or dropped and counts the tokens that reach the loss.
 
-- verl's `rollout_is_threshold` maps to `cap`. Its token-level rejection bounds the inverse ratio, so pass `keep=(1 / upper, 1 / lower)`.
+- verl's `rollout_is_threshold` maps to `cap`. Its `token_k1` rejection compares the log of the inverse ratio. Pass the original `inverse_keep=(lower, upper)` bounds to avoid rounding a reciprocal at the boundary. Use either `keep` or `inverse_keep`.
 - slime's REINFORCE loss compares A with the policy it is training, not with the old one. Its weights do not follow from C, and the report says so when they fail.
 
 ## Share a case
