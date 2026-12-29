@@ -211,3 +211,59 @@ def test_the_module_runs_without_an_installed_script(tmp_path):
     command = [sys.executable, "-m", "rewardcheck.cli", "parity", "check", run]
     done = subprocess.run(command, capture_output=True, text=True, check=False)
     assert done.returncode == 2 and "calibrate_on_healthy_runs" in done.stdout
+
+
+def test_plan_inherits_the_pre_update_run_and_keeps_it_when_moved(tmp_path, capsys):
+    home = tmp_path / "runs"
+    early, late = save(home / "before"), save(home / "after", seed=1, size=1.0)
+    gate = home / "limits.json"
+    parity.Gate(0.15, 0.05).save(gate)
+    plan = home / "plan.json"
+    check = ["parity", "check", late, "--baseline", str(gate), "--before", early]
+    assert main(check) == 1
+    args = ["parity", "plan", late, "--output", str(plan)]
+    for options in ([], ["--baseline", str(gate)]):
+        assert main([*args, *options]) == 2
+        todo = parity.Plan.load(plan)
+        assert todo.result.next_probe == "resync_same_revision_and_rescore"
+        assert not todo.recipe and not todo.steps
+        assert str(home) not in plan.read_text()
+        assert str(home) not in (home / "after/report.json").read_text()
+    (home / "after/report.json").unlink()
+    assert main([*args, "--before", early, "--baseline", str(gate)]) == 2
+    assert parity.Plan.load(plan).result.next_probe == "resync_same_revision_and_rescore"
+    # The saved paths remain valid after moving the whole experiment.
+    moved = home.rename(tmp_path / "moved")
+    assert (
+        parity.Plan.load(moved / "plan.json").result.next_probe
+        == "resync_same_revision_and_rescore"
+    )
+    save(moved / "before", seed=22)
+    assert main(["parity", "verify", str(moved / "plan.json"), "--output", str(moved / "out")]) == 3
+    assert "run check and plan again" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", ["gate", "earlier", "later", "old_report"])
+def test_a_stale_report_cannot_authorize_a_new_worklist(tmp_path, capsys, change):
+    early, late = save(tmp_path / "early"), save(tmp_path / "late", seed=1, size=1.0)
+    check = ["parity", "check", late, "--max-p99", "0.15", "--max-tail-rate", "0.05"]
+    assert main([*check, "--before", early]) == 1
+    report = tmp_path / "late/report.json"
+    data = json.loads(report.read_text())
+    if change == "gate":
+        data["gate"]["max_p99"] = 3
+    elif change == "earlier":
+        save(tmp_path / "early", seed=2)
+    elif change == "later":
+        case = parity.load(late)
+        prefill = {r.key: list(zip(r.rollout, r.tokens, strict=True)) for r in case.rows}
+        (tmp_path / "late/prefill.json").write_text(json.dumps(prefill))
+    else:
+        del data["inputs"]
+    report.write_text(json.dumps(data))
+    output = tmp_path / "plan.json"
+    plan = ["parity", "plan", late, "--output", str(output)]
+    assert main(plan) == 3 and not output.exists()
+    assert "run check and plan again" in capsys.readouterr().err
+    assert main([*check, "--before", early]) == 1
+    assert main(plan) == 2 and output.exists()

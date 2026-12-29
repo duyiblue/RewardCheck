@@ -12,7 +12,7 @@ from typing import NoReturn
 
 from . import parity
 from .parity.compare import PROMPTS
-from .parity.recipe import KINDS
+from .parity.recipe import KINDS, bind_inputs, bound_before
 from .parity.storage import rescored
 from .parity.trials import clear
 from .report import debugging
@@ -57,6 +57,7 @@ def _parser() -> argparse.ArgumentParser:
     todo = add("plan", "list the measurements worth paying for, 0 means the worklist was written")
     todo.add_argument("run", type=Path)
     todo.add_argument("--baseline", type=Path, help="default: the limits in report.json")
+    todo.add_argument("--before", type=Path, help="default: pre-update capture used by check")
     todo.add_argument("--allow", default=",".join(KINDS), help="comma separated, default: all")
     todo.add_argument("--min-throughput", type=float, default=0.95, help="share to keep")
     todo.add_argument("--max-peak-gib", type=float, help="memory limit, required to certify")
@@ -100,7 +101,9 @@ def _check(args: argparse.Namespace) -> int:
     before = parity.load(args.before) if args.before else None
     later = rescored(_home(args.run))
     result = parity.check(parity.load(args.run), gate=gate, before=before, **later)
-    text = json.dumps(result.as_dict(), indent=1, allow_nan=False)
+    data = result.as_dict()
+    data["inputs"] = bind_inputs(args.run, args.before, data["gate"])
+    text = json.dumps(data, indent=1, allow_nan=False)
     report.write_text(text + "\n", encoding="utf-8")
     print(result)
     return EXIT[result.status]
@@ -116,19 +119,27 @@ def _baseline(args: argparse.Namespace) -> int:
 
 def _plan(args: argparse.Namespace) -> int:
     report = _home(args.run) / "report.json"
+    data = {}
+    if report.exists() and not (args.baseline and args.before):
+        data = json.loads(report.read_text(encoding="utf-8"))
     if args.baseline:
         gate = parity.Gate.load(args.baseline)
-    elif report.exists() and (stored := json.loads(report.read_text(encoding="utf-8"))["gate"]):
-        gate = parity.Gate(**stored)
+    elif data.get("gate"):
+        gate = parity.Gate(**data["gate"])
     else:
         raise ValueError("no limits, run check with --baseline first or pass --baseline here")
+    before = args.before
+    if data:
+        recorded = bound_before(args.run, data, "report")
+        before = before or recorded
     case = parity.load(args.run)
-    result = parity.check(case, gate=gate, **rescored(_home(args.run)))
+    earlier = parity.load(before) if before else None
+    result = parity.check(case, gate=gate, before=earlier, **rescored(_home(args.run)))
     todo = parity.plan(
         case, result, allow=args.allow.split(","),
         min_throughput=args.min_throughput, max_peak_gib=args.max_peak_gib,
     )  # fmt: skip
-    todo.save(args.output, args.run)
+    todo.save(args.output, args.run, before=before)
     print(todo)
     return EXIT["PASS" if todo.steps or result.ok else "UNKNOWN"]
 
@@ -136,7 +147,7 @@ def _plan(args: argparse.Namespace) -> int:
 def _verify(args: argparse.Namespace) -> int:
     clear(args.output)
     todo = parity.Plan.load(args.plan)
-    case = Path(json.loads(args.plan.read_text(encoding="utf-8"))["case"])
+    case = args.plan.parent / json.loads(args.plan.read_text(encoding="utf-8"))["case"]
     trials = args.trials or _home(case) / "trials"
     runner = parity.LocalRunner(trials) if args.runner else None
     decision = parity.verify(todo, runner=runner, budget_gpu_minutes=args.gpu_minutes)

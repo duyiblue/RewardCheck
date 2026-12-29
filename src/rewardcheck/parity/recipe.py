@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -13,10 +14,10 @@ from typing import Any, Protocol
 
 from .capture import Trace, alike, by_name, effective, layers_of, setting
 from .compare import Gate, Result, _left_out, check, too_few
-from .storage import load, rescored
+from .storage import LATER, _manifest, load, rescored
 from .triage import CROSS, NO_PREFILL, copied
 
-FORMAT = "rewardcheck.plan/1"
+FORMAT = "rewardcheck.plan/2"
 KINDS = ("prefill", "layer_diff", "r3")
 ROUTES = "actor_rollout_ref.rollout.enable_rollout_routing_replay=True"
 MODE = "actor_rollout_ref.actor.{}.router_replay.mode={}"
@@ -142,9 +143,19 @@ class Plan:
         listed: dict[str, Any] = json.loads(json.dumps(data | {"steps": steps}))
         return listed
 
-    def save(self, path: str | Path, case: str | Path) -> None:
-        """Write the worklist. case is the directory the measured case was saved to."""
-        data = {"format": FORMAT, "case": str(case), "gate": asdict(self.gate), **self._worklist()}
+    def save(self, path: str | Path, case: str | Path, *, before: str | Path | None = None) -> None:
+        """Write the worklist and bind the saved case and optional pre-update capture to it."""
+        if before is None and "before the update" in self.result.metrics:
+            raise ValueError("pass before= with the pre-update capture used by check")
+        if _trace_id(self.case) != _trace_id(load(case)):
+            raise ValueError("the saved case differs from the one used for this plan")
+        data: dict[str, Any] = {
+            "format": FORMAT,
+            "case": os.path.relpath(case, Path(path).parent),
+            "gate": asdict(self.gate),
+            **self._worklist(),
+        }
+        data["inputs"] = bind_inputs(Path(case), before, data["gate"])
         data["seal"] = _seal(data)
         Path(path).write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
@@ -156,9 +167,11 @@ class Plan:
             raise ValueError(f"{Path(path).name} is not a {FORMAT} file")
         if data.get("seal") != _seal(data):
             raise ValueError("this file was edited, limits are fixed before the trials: plan again")
-        home, gate = Path(data["case"]), Gate(**data["gate"])
+        home, gate = Path(path).parent / data["case"], Gate(**data["gate"])
         case = load(home)
-        result = check(case, gate=gate, **rescored(home if home.is_dir() else home.parent))
+        before = bound_before(home, data, "plan")
+        later = rescored(home if home.is_dir() else home.parent)
+        result = check(case, gate=gate, before=load(before) if before else None, **later)
         todo = plan(case, result, **{name: data[name] for name in _ASKED})
         if any(data.get(name) != value for name, value in todo._worklist().items()):
             raise ValueError("the case or this file changed since the plan was made, plan again")
@@ -168,10 +181,47 @@ class Plan:
 _ASKED = ("allow", "buckets", "min_throughput", "max_peak_gib")  # what a plan was asked to hold
 
 
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _trace_id(case: Trace) -> str:
+    # Saving renames the samples. Compare the normalized manifest and the token sequences.
+    return _digest([_manifest(case, case.context, {}), [(r.context, r.tokens) for r in case.rows]])
+
+
+def _files(case: Path) -> dict[str, str]:
+    """Bind only input files. Rewriting a report or adding trials does not change a case."""
+    manifest = case / "manifest.json" if case.is_dir() else case
+    paths = {"manifest": manifest}
+    paths.update({name: manifest.parent / f"{name}.json" for name in ("tokens", *LATER)})
+    return {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in paths.items() if p.exists()}
+
+
+def bind_inputs(case: Path, before: str | Path | None, gate: Any) -> dict[str, Any]:
+    """Record the pre-update location relative to this case and pin all measured inputs."""
+    home = case if case.is_dir() else case.parent
+    earlier = os.path.relpath(before, home) if before is not None else None
+    inputs = [_files(case), _files(Path(before)) if before is not None else None, gate]
+    return {"before": earlier, "sha256": _digest(inputs)}
+
+
+def bound_before(case: Path, data: Mapping[str, Any], source: str) -> Path | None:
+    """Reject stale reports and plans even when the same worklist would be generated."""
+    saved = data.get("inputs") or {}
+    home = case if case.is_dir() else case.parent
+    before = home / saved["before"] if saved.get("before") is not None else None
+    if saved != bind_inputs(case, before, data["gate"]):
+        raise ValueError(
+            f"inputs are unbound or changed since the {source} was made, run check and plan again"
+        )
+    return before
+
+
 def _seal(data: Mapping[str, Any]) -> str:
     """Tells an edited plan from the one that was written. The case may move to another place."""
     kept = {name: value for name, value in data.items() if name not in ("seal", "case")}
-    return hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest()[:16]
+    return _digest(kept)
 
 
 # A control can fail the numerical limits. A broken measurement cannot be a baseline.

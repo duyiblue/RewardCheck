@@ -1831,3 +1831,48 @@ def test_a_report_sglang_wrote_for_two_swapped_experts(tmp_path):
     report = parity.read_layers(records, names=names, layers=range(5))
     never = [f.position for f in report.findings if f.check == "layer_missing"]
     assert len(never) == 5 and never[0] == "layer=4 attn_output"
+
+
+@pytest.mark.parametrize(
+    "change", ["evidence", "token", "score", "prefill", "prefill_again", "actor_again"]
+)
+def test_same_steps_cannot_hide_changes_to_measured_inputs(tmp_path, change):
+    todo = make(moe())
+    home, file = tmp_path / "step17", tmp_path / "plan.json"
+    manifest = parity.save(todo.case, home)
+    todo.save(file, manifest)
+    original = parity.Plan.load(file)
+    if change in ("evidence", "score"):
+        data = json.loads(manifest.read_text())
+        if change == "evidence":
+            data["evidence"].update(
+                rollout_revision="999", actor_revision="999", environment="8xA100 fp16"
+            )
+        else:
+            data["samples"][0]["actor"][1] -= 0.01
+        manifest.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="saved case differs"):
+            todo.save(tmp_path / "other.json", home)
+    elif change == "token":
+        path = home / "tokens.json"
+        tokens = json.loads(path.read_text())
+        tokens[0]["tokens"][0] += 1
+        path.write_text(json.dumps(tokens))
+    else:
+        # The optional measurement leaves the same worklist in place.
+        (home / f"{change}.json").write_text("null")
+    assert make(parity.load(home)).steps == original.steps
+    with pytest.raises(ValueError, match="changed since the plan was made"):
+        parity.Plan.load(file)
+
+
+def test_saving_a_python_plan_cannot_silently_drop_the_pre_update_run(tmp_path):
+    before, case = run("r4", "base"), moe()
+    todo = parity.plan(case, parity.check(case, gate=GATE, before=before))
+    parity.save(case, tmp_path / "case")
+    parity.save(before, tmp_path / "before")
+    plan = tmp_path / "plan.json"
+    with pytest.raises(ValueError, match="pass before="):
+        todo.save(plan, tmp_path / "case")
+    todo.save(plan, tmp_path / "case", before=tmp_path / "before")
+    assert parity.Plan.load(plan).result.next_probe == "resync_same_revision_and_rescore"
