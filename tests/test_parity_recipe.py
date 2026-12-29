@@ -1631,6 +1631,38 @@ def test_a_ratio_on_the_edge_of_a_range_is_inside():
     assert parity.check_correction(far, weights=[[math.exp(20), math.exp(-20)]], cap=1e12).ok
 
 
+@pytest.mark.parametrize("rule", ["weights", "mask"])
+def test_a_rounded_log_ratio_needs_the_precision_only_at_an_ambiguous_boundary(rule):
+    z = 0.6931471824645996  # log(2), stored in float32
+    case = trace([[-2 * z, -z, -z]], [[-z, -2 * z, -z]])
+    args = {"weights": [[2.0, 0.5, 1.0]], "cap": (0.5, 2.0)}
+    if rule == "mask":
+        args = {"mask": [[1, 1, 1]], "keep": (0.5, 2.0)}
+    assert parity.check_correction(case, precision="float32", **args).ok
+    assert parity.check_correction(case, precision="float64", **args).status == "FAIL"
+    ambiguous = parity.check_correction(case, **args)
+    assert ambiguous.status == "UNKNOWN" and "precision" in str(ambiguous)
+    assert [f.position for f in ambiguous.findings] == [
+        "sample=0 response_token=0",
+        "sample=0 response_token=1",
+    ]
+    args[rule][0][2] = 0  # an unambiguous fault in the same batch must still fail
+    report = parity.check_correction(case, **args)
+    assert report.status == "FAIL"
+    assert [f.position for f in report.findings if f.status == "FAIL"] == [
+        "sample=0 response_token=2"
+    ]
+    with pytest.raises(ValueError, match="precision"):
+        parity.check_correction(case, precision="float16", **args)
+
+
+@pytest.mark.parametrize("cap", [1e-100, 1e100, (1e-100, 2), (0.5, 1e100)])
+def test_a_cap_must_stay_positive_and_finite_in_the_chosen_precision(cap):
+    case = trace([[-1]], [[-1]])
+    with pytest.raises(ValueError, match="positive and finite"):
+        parity.check_correction(case, weights=[[0]], cap=cap, precision="float32")
+
+
 def test_the_count_of_a_correction_leaves_out_what_was_masked_before():
     case = trace([[-1.0] * 2] * 4, [[-1.0] * 2, [0.0] * 2, [-1.0] * 2, [0.0] * 2], mask=[
         [1, 1], [1, 1], [0, 0], [1, 0],

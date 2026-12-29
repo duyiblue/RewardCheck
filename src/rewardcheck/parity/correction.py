@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
-from typing import Any
+import struct
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any, Literal
 
 from ..gae import _cell_problem, _coarse, _finite, _is_num, _plain
 from ..report import Finding, Report
@@ -46,6 +47,36 @@ def fits(grid: Any, sizes: list[int]) -> bool:
     )
 
 
+def _f32(x: float) -> float:
+    return float(struct.unpack("f", struct.pack("f", x))[0])
+
+
+def _rule(
+    a: float,
+    c: float,
+    cap: float | tuple[float, float] | None,
+    keep: tuple[float, float] | None,
+    cast: Callable[[float], float],
+) -> tuple[bool, float, float]:
+    """verl compares token_k1 in log space and IcePop on the exponentiated tensor."""
+    gap = max(-CLAMP, min(CLAMP, cast(cast(c) - cast(a))))
+    ratio = cast(math.exp(gap))
+    allowed = keep is None or cast(math.log(keep[0])) <= gap <= cast(math.log(keep[1]))
+    if cap is None:
+        expected = 1.0
+    elif isinstance(cap, (tuple, list)):
+        expected = ratio if cast(cap[0]) <= ratio <= cast(cap[1]) else 0.0
+    else:
+        expected = min(ratio, cast(cap))
+    return allowed, expected, ratio
+
+
+def _matches(x: float | None, expected: float) -> bool:
+    if x is None or x < 0 or (x == 0) != (expected == 0):
+        return False
+    return abs(x - expected) <= 1e-4 * max(1.0, expected)
+
+
 def check_correction(
     trace: Trace,
     *,
@@ -54,6 +85,7 @@ def check_correction(
     mask: Any = None,
     keep: tuple[float, float] | None = None,
     normalized: bool = False,
+    precision: Literal["float32", "float64"] | None = None,
 ) -> Report:
     """Check the importance weights and the mask that reach the loss against the declared rule.
 
@@ -63,12 +95,23 @@ def check_correction(
     only rejects. Pass weights and mask as rows in the order of the case, or by sample ID where
     the loss reads another order. The rule is recomputed here from the scores. Correct weights
     soften a mismatch, they do not make the two sides agree.
+
+    precision is the dtype used to compute the correction. Without it a decision that depends
+    on rounding at a boundary stays UNKNOWN. Both ranges are inclusive and strictly positive.
     """
     keys = [row.key for row in trace.rows]
     weights, mask = in_order(weights, keys), in_order(mask, keys)
     scope = f"{trace.origin}, token-level rollout correction, cap={cap}, keep={keep}"
+    if precision not in (None, "float32", "float64"):
+        raise ValueError("precision must be float32, float64 or None")
+    if precision:
+        scope += f", precision={precision}"
     if not (cap is None or _positive(cap) or _is_pair(cap)) or not (keep is None or _is_pair(keep)):
         raise ValueError("cap and keep need finite positive bounds, ordered (low, high) for pairs")
+    if precision == "float32" and cap is not None:
+        bounds = cap if isinstance(cap, (tuple, list)) else (cap,)
+        if not all(_positive(_f32(x)) for x in bounds):
+            raise ValueError("cap must stay positive and finite in float32")
 
     def unknown(reason: str) -> Report:
         return Report((Finding("UNKNOWN", "correction_input", reason=reason),), scope)
@@ -101,6 +144,8 @@ def check_correction(
                 return unknown("a score is no log probability, so no ratio follows from it")
     findings: list[Finding] = []
     changed, dropped, left, total = list[str](), list[str](), 0, 0
+    cast = _f32 if precision == "float32" else float
+    unclear = "float32 and float64 disagree at this boundary. Specify the correction precision"
     for row, own, marks in zip(rows, given, after, strict=True):
         touched, remaining = False, 0
         for t, kept in enumerate(row.mask):
@@ -112,23 +157,26 @@ def check_correction(
                     reason = "masked out before rejection, yet it reaches the loss"
                     findings.append(Finding("FAIL", "correction_mask", spot, 0, 1, reason))
                 continue
-            ratio = math.exp(max(-CLAMP, min(CLAMP, row.actor[t] - row.rollout[t])))
-            allowed = keep is None or keep[0] <= ratio <= keep[1]
-            if stays != allowed:
+            a, c = row.rollout[t], row.actor[t]
+            allowed, expected, ratio = _rule(a, c, cap, keep, cast)
+            other, alternate = allowed, expected
+            if precision is None:
+                other, alternate, _ = _rule(a, c, cap, keep, _f32)
+            if allowed != other:
+                findings.append(Finding("UNKNOWN", "correction_mask", spot, reason=unclear))
+            elif stays != allowed:
                 reason = f"ratio {ratio:.4g} {'inside' if allowed else 'outside'} the kept range"
                 pair = float(allowed), float(stays)
                 findings.append(Finding("FAIL", "correction_mask", spot, *pair, reason))
-            if cap is None:
-                expected = 1.0
-            elif isinstance(cap, (tuple, list)):
-                expected = ratio if cap[0] <= ratio <= cap[1] else 0.0
-            else:
-                expected = min(ratio, cap)
-            touched = touched or (stays and abs(expected - 1) > 1e-3)
+            if not stays:
+                continue
+            touched = touched or abs(expected - 1) > 1e-3
             x = own[t]
             seen = float(x) if _is_num(x) and _finite(x) else None
-            valid = seen is not None and seen >= 0 and (seen == 0) == (expected == 0)
-            if stays and not (valid and abs(x - expected) <= 1e-4 * max(1.0, expected)):
+            matches = _matches(seen, expected)
+            if matches != _matches(seen, alternate):
+                findings.append(Finding("UNKNOWN", "correction_weight", spot, reason=unclear))
+            elif not matches:
                 reason = f"weight of a token with ratio {ratio:.4g}"
                 findings.append(Finding("FAIL", "correction_weight", spot, expected, seen, reason))
         changed += [row.key] if touched else []
@@ -139,7 +187,9 @@ def check_correction(
     count = f"{len(changed)} of {len(rows)} responses reweighted{_named(changed)}, "
     count += f"{len(dropped)} dropped entirely{_named(dropped)}, {left} of {total} tokens reach "
     count += "the loss"
-    if trace.origin == "slime" and any(f.check == "correction_weight" for f in findings):
+    if trace.origin == "slime" and any(
+        f.check == "correction_weight" and f.status == "FAIL" for f in findings
+    ):
         count += ". slime's REINFORCE loss weighs with the scores of the policy it trains, which "
         count += "are not in this case"
     if findings:
