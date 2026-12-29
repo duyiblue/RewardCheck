@@ -172,13 +172,19 @@ def load(path: str | Path) -> Trace:
     rows, problems = [], [Finding(**finding) for finding in data["problems"]]
     for i, sample in enumerate(data["samples"]):
         text = local[i] if local else {"context": None, "tokens": None}
-        scores = {}
-        for name in COLUMNS:
-            if name == "processed" and name not in sample:
-                continue
+        scores: dict[str, Any] = {}
+        for name in ("rollout", "actor"):
             if name not in sample or not isinstance(sample[name], list):
                 raise ValueError(f"sample {i} needs a list of {name} scores")
             scores[name] = [_parsed(x) for x in sample[name]]
+        if "processed" in sample:
+            values = sample["processed"]
+            try:
+                scores["processed"] = (
+                    [_parsed(x) for x in values] if isinstance(values, list) else None
+                )
+            except ValueError:
+                scores["processed"] = None  # invalid optional data still leaves A and C usable
         row, found = _row(
             str(sample["key"]), scores, sample["mask"], text["tokens"], text["context"],
             sample["prompt"], sample["bucket"],

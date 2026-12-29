@@ -119,3 +119,16 @@ def test_malformed_processed_column_does_not_hide_a_score_failure_on_that_row(tm
     result = parity.check(parity.load(path), gate=GATE)
     assert result.coverage["scores"] == result.sampling == "FAIL"
     assert result.first["s0"] == 0 and result.metrics["all tokens"].tokens == sum(map(len, ids))
+
+
+@pytest.mark.parametrize("broken", [None, {}, "not a row", ["not a score"]])
+def test_unreadable_processed_data_cannot_erase_valid_scores(tmp_path, broken):
+    a, c, ids, prompts = scores()
+    path = parity.save(trace(a, c, ids, prompts, processed=a), tmp_path)
+    data = json.loads(path.read_text())
+    data["samples"][1]["processed"] = broken
+    path.write_text(json.dumps(data))
+    report = parity.check(parity.load(path), gate=GATE)
+    assert report.coverage["scores"] == "PASS"
+    assert report.sampling == report.status == "UNKNOWN"
+    assert report.metrics["all tokens"].tokens == sum(map(len, ids))
