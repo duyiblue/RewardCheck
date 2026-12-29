@@ -76,3 +76,46 @@ def test_a_shared_job_difference_is_only_a_count(tmp_path):
     copy = parity.share(run, tmp_path / "copy")
     assert private not in copy.read_text()
     assert parity.load(copy).context["job_differs"] == 2
+
+
+@pytest.mark.parametrize(
+    "fault, status",
+    [("short", "FAIL"), ("long", "FAIL"), ("missing", "UNKNOWN"), ("count", "UNKNOWN")],
+)
+def test_malformed_sampling_records_do_not_discard_score_evidence(tmp_path, fault, status):
+    a, c, ids, prompts = scores()
+    engine = [p + y for p, y in zip(prompts, ids, strict=True)]
+    evidence = replace(trace(a, c).evidence, inputs_matched=None)
+    drawn = [row.copy() for row in a]
+    if fault == "short":
+        drawn[2].pop()
+    elif fault == "long":
+        drawn[2].append(-1)
+    elif fault == "missing":
+        drawn[2][3] = None
+    else:
+        drawn.pop()
+    case = trace(a, c, ids, prompts, engine_ids=engine, evidence=evidence, processed=drawn)
+    plain = parity.check(trace(a, c, ids, prompts), gate=GATE)
+    stored = parity.save(case, tmp_path / "private")
+    shared = parity.share(stored, tmp_path / "shared")
+    for copy in (case, parity.load(stored), parity.load(shared)):
+        assert copy.evidence.inputs_matched and len(copy.rows) == len(a)
+        repeat = {r.key: r.actor for r in copy.rows}
+        report = parity.check(copy, gate=GATE, actor_again=repeat)
+        assert report.status == report.coverage["sampling"] == status
+        assert report.coverage["scores"] == "PASS" and report.metrics == plain.metrics
+        assert report.next_probe == "complete_the_capture"
+        assert {f.check for f in report.findings if f.status != "PASS"} == {"parity_sampling"}
+
+
+def test_malformed_processed_column_does_not_hide_a_score_failure_on_that_row(tmp_path):
+    a, c, ids, prompts = scores()
+    c[0] = [x - 2 for x in a[0]]
+    path = parity.save(trace(a, c, ids, prompts, processed=a), tmp_path)
+    data = json.loads(path.read_text())
+    data["samples"][0]["processed"].pop()
+    path.write_text(json.dumps(data))
+    result = parity.check(parity.load(path), gate=GATE)
+    assert result.coverage["scores"] == result.sampling == "FAIL"
+    assert result.first["s0"] == 0 and result.metrics["all tokens"].tokens == sum(map(len, ids))

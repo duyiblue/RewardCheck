@@ -361,9 +361,8 @@ def _drawn(rows: Sequence[Row]) -> list[Finding]:
 
 
 def _sampling(trace: Trace, result: Result) -> str:
-    for finding in result.findings:
-        if finding.check == "parity_sampling":
-            return finding.status
+    if issues := tuple(f for f in result.findings if f.check == "parity_sampling"):
+        return Report(issues).status
     if not result.metrics or trace.problems:
         return "UNKNOWN"
     for row in trace.rows:
@@ -682,12 +681,19 @@ def _compare(
     actor_again: Mapping[str, Any] | None = None,
     earlier: Result | None = None,
 ) -> Result:
+    # Sampling problems affect the joint verdict but never invalidate an A/C comparison,
+    # including the derived comparisons against a second prefill or a repeated trainer pass.
+    sampling = [f for f in trace.problems if f.check == "parity_sampling"]
+    if sampling:
+        trace = replace(
+            trace, problems=tuple(f for f in trace.problems if f.check != "parity_sampling")
+        )
     rows, findings = trace.rows, list(trace.problems)
     scope = f"{trace.origin}, A engine vs C trainer, responses={len(rows)}"
     split = next((f for f in findings if f.status == "FAIL"), None)
     if split is not None:  # different inputs, any probability gap would be meaningless
         probe = "fix_first_input_divergence"
-        return Result(tuple(findings), scope, "", split.position, probe, gate=gate)
+        return Result(tuple(findings + sampling), scope, "", split.position, probe, gate=gate)
     probes = ["complete_the_capture"] if findings else []
 
     spots: list[Spot] = []
@@ -710,10 +716,15 @@ def _compare(
     doubts = _doubts(trace.evidence)
     cut, hidden, whole_rows = _left_out(rows)
     aside = f"{hidden}, and they were not compared" if hidden else ""
-    findings += cut + (odd := _drawn(rows))
+    odd = _drawn(rows)
     probes += ["fix_response_mask"] if cut else []
-    if odd:
-        probes += [RAW if odd[0].status == "FAIL" else "complete_the_capture"]
+    if odd and odd[0].status == "FAIL":
+        sampling.extend(odd)
+        probes.append(RAW)
+    elif sampling or odd:
+        sampling = sampling or odd
+        probes.append("complete_the_capture")
+    findings += cut + sampling
     if not spots:
         reason = "no response token is left to compare"
         doubts.append((Finding("UNKNOWN", "parity", reason=reason), "collect_more_responses"))

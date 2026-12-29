@@ -240,7 +240,7 @@ def share(run: str | Path, directory: str | Path) -> Path:
     safe = tuple(
         Finding(
             f.status if f.status in ("UNKNOWN", "FAIL", "ERROR") else "UNKNOWN",
-            "parity_input",
+            "parity_sampling" if f.check == "parity_sampling" else "parity_input",
             f.position,
             reason="see the private capture",
         )

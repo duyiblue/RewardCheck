@@ -223,20 +223,30 @@ def _row(
         return None, [_unknown("the response mask must hold exact 0/1 values", spot)]
     if tokens is not None and len(tokens) != size:
         return None, [_unknown(f"the mask covers {size} of {len(tokens)} response tokens", spot)]
-    columns: list[tuple[float, ...]] = []
-    for name, values in scores.items():
+
+    def column(name: str, values: Any) -> tuple[float, ...] | Finding:
         if coarse := _coarse(name, values):
-            return None, [_unknown(coarse, spot)]
+            return _unknown(coarse, spot)
         values = _plain(values)
         if not isinstance(values, (list, tuple)):
-            return None, [_unknown(f"{name} is missing", spot)]
+            return _unknown(f"{name} is missing", spot)
         if len(values) != size:
-            return None, [_fail(f"{len(values)} {name} for {size} response tokens", spot)]
+            return _fail(f"{len(values)} {name} for {size} response tokens", spot)
         # Observation tokens carry no score, so None is fine there and nowhere else.
         for t, (x, m) in enumerate(zip(values, mask, strict=True)):
             if m and not _is_num(x):
-                return None, [_unknown(f"{name} has no number here", place(key, t))]
-        columns.append(tuple(float(x) if _is_num(x) else math.nan for x in values))
+                return _unknown(f"{name} has no number here", place(key, t))
+        return tuple(float(x) if _is_num(x) else math.nan for x in values)
+
+    columns, problems = list[tuple[float, ...]](), list[Finding]()
+    for name, values in scores.items():
+        parsed = column(name, values)
+        if isinstance(parsed, Finding):
+            if name != "processed":
+                return None, [parsed]
+            problems.append(replace(parsed, check="parity_sampling"))
+        else:
+            columns.append(parsed)
     known = None if context is None else tuple(int(t) for t in context)
     rollout, actor, *processed = columns
     pairs = [(a, c) for a, c, m in zip(rollout, actor, mask, strict=True) if m]
@@ -255,7 +265,7 @@ def _row(
         bucket=bucket,
         processed=processed[0] if processed else None,
     )
-    return row, []
+    return row, problems
 
 
 def _trace(
@@ -316,7 +326,6 @@ def from_arrays(
     given = {"responses": responses, "prompts": prompts, "engine_ids": engine_ids, "mask": mask}
     plain = {name: _plain(value) for name, value in given.items() if value is not None}
     columns = {"rollout_log_probs": _split(rollout), "old_log_probs": _split(actor)}
-    columns |= {} if processed is None else {"processed": _split(processed)}
     count = len(columns["old_log_probs"])
     names = [str(k) for k in (range(count) if keys is None else _plain(keys))]
     named, reason = _by_name(buckets, names)
@@ -332,6 +341,13 @@ def from_arrays(
         return Trace((), evidence, (_unknown(reason),), origin)
     rows: list[Row] = []
     problems: list[Finding] = []
+    if processed is not None:
+        drawn = _split(processed)
+        if hasattr(drawn, "__len__") and len(drawn) == count:
+            columns["processed"] = drawn
+        else:
+            reason = "processed scores and responses have different sample counts"
+            problems.append(Finding("UNKNOWN", "parity_sampling", reason=reason))
     compared = True
     for i, key in enumerate(names):
         tokens, context, engine = (
@@ -365,7 +381,12 @@ def from_arrays(
         if sum(max(0, count - 1) for count in blank) >= FILLED // 2:
             reason = f"the rows end in {sum(blank)} zeros on both sides, is that padding? "
             problems.append(_unknown(f"{reason}Pass the mask"))
-    if compared and rows and evidence.inputs_matched is None and not problems:
+    if (
+        compared
+        and rows
+        and evidence.inputs_matched is None
+        and all(f.check == "parity_sampling" for f in problems)
+    ):
         evidence = replace(evidence, inputs_matched=True)
     return _trace(rows, evidence, problems, origin)
 
