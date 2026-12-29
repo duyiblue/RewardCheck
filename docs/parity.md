@@ -200,11 +200,13 @@ Check the engine’s actual `logprobs_mode`. Declare `transform="temperature=0.8
 
 If you already applied rejection sampling, set `after_correction=True` and pass the original response mask as `mask=`. Rejection alone can leave no weights or other marker. A repeated score can be a rejected token shared by multiple completions. Never rely on the padding heuristic to reconstruct a lost mask.
 
-`from_verl` cross-checks the trainer's `input_ids` against the split fields, including attended tool outputs. Record both weight bounds per generated answer. In slime, record a version for every generation segment. Partial records cannot establish a common revision.
+`from_verl` cross-checks the trainer's `input_ids` against the split fields, including attended tool outputs. An active row missing response IDs cannot establish a batch-wide match. Errors on other rows remain visible. An unpadded `input_ids` row can supply the prompt when the split prompt is missing. Pass `attention_mask` on padded batches to distinguish tool output from padding. An ambiguous boundary leaves the comparison UNKNOWN.
+
+Record both weight bounds per generated answer. In slime, record a version for every generation segment. Partial records cannot establish a common revision.
 
 `from_verl` also reads a padded `DataProto`, a `TensorDict` or a plain dictionary with the same names. To test engine and trainer without training, [this patch](../patches/verl-capture.patch) adds an optional `--capture-dir` to verl's own `scripts/rollout_logprob_diff.py`. It also numbers the script's weight updates, so that a capture can name them.
 
-The patch is tested against verl [8cbf2fe](https://github.com/verl-project/verl/commit/8cbf2fe24c5eaf359170a88ca4c6ef715411b9d3) and [5b33761](https://github.com/verl-project/verl/commit/5b337616684d54adbecea4186599725c6c9ce13b). Refit rounds in one job share a run ID. Multimodal input equality remains unknown without the media. Check worker versions yourself. The fingerprint reflects the driver’s view of the model, dtype, library versions, layout and scoring configuration. For SGLang, `SGLANG_RETURN_ORIGINAL_LOGPROB` can select raw scores.
+The patch is tested against verl [8cbf2fe](https://github.com/verl-project/verl/commit/8cbf2fe24c5eaf359170a88ca4c6ef715411b9d3) and [5b33761](https://github.com/verl-project/verl/commit/5b337616684d54adbecea4186599725c6c9ce13b). Refit rounds in one job share a run ID. Both the patch and the adapter accept empty dictionaries or `None` in verl’s `multi_modal_inputs` for text-only rows. If any row includes media, matching token IDs alone leave input equality UNKNOWN. An explicit token mismatch still fails. Check worker versions yourself. The fingerprint reflects the driver’s view of the model, dtype, library versions, layout and scoring configuration. For SGLang, `SGLANG_RETURN_ORIGINAL_LOGPROB` can select raw scores.
 
 ### slime
 
@@ -343,7 +345,9 @@ Run the steps with your own launcher. Each one gets a directory `runs/step17/tri
 | `after_update` | A capture after one optimizer step and weight transfer | `update_finite`, `weights_changed`, `loss_inputs` |
 | `performance` | | `tokens_per_s` with `original` and `recipe`, `equal_work`, `peak_gib`, `options`, `environment` |
 
-Write captures with `parity.save`, including the original prompt and response IDs. Public copies cannot certify a replay. Original controls may exceed numerical limits, but missing inputs, invalid scores, unexplained masks and other measurement errors block certification. A run counts only if all of this holds.
+Write captures with `parity.save`, including the original prompt and response IDs. Public copies cannot certify a replay. Original controls may exceed numerical limits, but missing inputs, invalid scores, unexplained masks and other measurement errors block certification. The verifier checks each supplied prefill and repeat before it can accept a control, a rollback or a holdout. This includes repeats on positions where A and C agreed. It uses those same measured results for certification and includes them in `trials.jsonl`. An unchanged `next_probe` only means the suggested next measurement is the same.
+
+A run counts only if all of this holds.
 
 - It lists the options it ran with, and they equal those in `plan.json`. The name of a run, its records, its evaluation, its data files, seeds and length and the checkpoint it starts from may differ.
 - It has a `run_id` of its own, and the `environment` and the weight revision of the case. All runs start from one checkpoint.
