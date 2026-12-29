@@ -181,7 +181,7 @@ def test_logprob_capture_agrees_with_the_debug_metrics():
     [
         ({"rollout_is": "token", "rollout_is_threshold": 1.02}, {"cap": 1.02}),
         ({"rollout_is": "token", "rollout_is_threshold": "0.97_1.05"}, {"cap": (0.97, 1.05)}),
-        # verl bounds rollout / trainer here, so the kept trainer / rollout range is its inverse
+        # token_k1 bounds log(rollout / trainer) using the original thresholds.
         (
             {
                 "rollout_is": "token",
@@ -189,11 +189,11 @@ def test_logprob_capture_agrees_with_the_debug_metrics():
                 "rollout_rs": "token_k1",
                 "rollout_rs_threshold": "0.95_1.04",
             },
-            {"cap": 2.0, "keep": (1 / 1.04, 1 / 0.95)},
+            {"cap": 2.0, "inverse_keep": (0.95, 1.04)},
         ),
         (
             {"rollout_is": None, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.95_1.04"},
-            {"keep": (1 / 1.04, 1 / 0.95)},
+            {"inverse_keep": (0.95, 1.04)},
         ),
     ],
 )
@@ -276,6 +276,11 @@ def test_rollout_correction_at_inclusive_thresholds(precision, upper, rule):
     if upper == 1.02:
         # One float32 step above log(1.02) still rounds to 1.02 in the exp domain.
         assert bool(selected[0, 3]) == (rule == "cap")
+        ratio_mask = (gaps.exp() >= 0.5) & (gaps.exp() <= upper)
+        direct = {"keep": (0.5, upper), "precision": precision}
+        assert parity.check_correction(case, mask=ratio_mask, **direct).ok
+        if rule == "keep":
+            assert parity.check_correction(case, mask=mask, **direct).status == "FAIL"
     bounds = {"cap": (0.5, upper)} if rule == "cap" else {"inverse_keep": (1 / upper, 2.0)}
     args = {"mask": mask, "weights": weights, "precision": precision, **bounds}
     report = parity.check_correction(case, **args)

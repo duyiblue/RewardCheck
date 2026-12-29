@@ -1631,6 +1631,18 @@ def test_a_ratio_on_the_edge_of_a_range_is_inside():
     assert parity.check_correction(far, weights=[[math.exp(20), math.exp(-20)]], cap=1e12).ok
 
 
+def test_keep_bounds_the_rounded_ratio_while_token_k1_bounds_the_log_ratio():
+    gap = math.nextafter(math.log(2), math.inf)
+    assert math.exp(gap) == 2.0
+    case = trace([[-gap, 0.0]], [[0.0, 0.0]])
+    for option, kept in (("keep", 1), ("inverse_keep", 0)):
+        rule = {option: (0.5, 2.0), "precision": "float64"}
+        assert parity.check_correction(case, mask=[[kept, 1]], **rule).ok
+        wrong = parity.check_correction(case, mask=[[1 - kept, 1]], **rule)
+        assert wrong.status == "FAIL"
+        assert wrong.findings[0].position == "sample=0 response_token=0"
+
+
 @pytest.mark.parametrize("rule", ["weights", "mask"])
 def test_a_rounded_log_ratio_needs_the_precision_only_at_an_ambiguous_boundary(rule):
     z = 0.6931471824645996  # log(2), stored in float32

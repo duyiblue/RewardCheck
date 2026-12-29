@@ -58,13 +58,16 @@ def _rule(
     a: float,
     c: float,
     cap: float | tuple[float, float] | None,
+    keep: tuple[float, float] | None,
     log_keep: tuple[float, float] | None,
     cast: Callable[[float], float],
 ) -> tuple[bool, float, float]:
     """verl compares token_k1 in log space and IcePop on the exponentiated tensor."""
     gap = max(-CLAMP, min(CLAMP, cast(cast(c) - cast(a))))
     ratio = cast(math.exp(gap))
-    allowed = log_keep is None or cast(log_keep[0]) <= gap <= cast(log_keep[1])
+    allowed = keep is None or cast(keep[0]) <= ratio <= cast(keep[1])
+    if log_keep is not None:
+        allowed = cast(log_keep[0]) <= gap <= cast(log_keep[1])
     if cap is None:
         expected = 1.0
     elif isinstance(cap, (tuple, list)):
@@ -100,8 +103,8 @@ def check_correction(
     the loss reads another order. The rule is recomputed here from the scores. Correct weights
     soften a mismatch, they do not make the two sides agree.
 
-    For verl token_k1, pass its original (low, high) as inverse_keep. This avoids rounding
-    the boundaries when computing reciprocals for keep.
+    keep compares the rounded ratio. For verl token_k1, pass its original (low, high)
+    as inverse_keep to compare the log ratio directly in the trainer's precision.
     precision is the dtype used to compute the correction. Without it a decision that depends
     on rounding at a boundary stays UNKNOWN. All ranges are inclusive and strictly positive.
     """
@@ -123,8 +126,6 @@ def check_correction(
     log_keep = None
     if inverse_keep is not None:
         log_keep = -math.log(inverse_keep[1]), -math.log(inverse_keep[0])
-    elif keep is not None:
-        log_keep = math.log(keep[0]), math.log(keep[1])
     if precision == "float32" and cap is not None:
         bounds = cap if isinstance(cap, (tuple, list)) else (cap,)
         if not all(_positive(_f32(x)) for x in bounds):
@@ -175,10 +176,10 @@ def check_correction(
                     findings.append(Finding("FAIL", "correction_mask", spot, 0, 1, reason))
                 continue
             a, c = row.rollout[t], row.actor[t]
-            allowed, expected, ratio = _rule(a, c, cap, log_keep, cast)
+            allowed, expected, ratio = _rule(a, c, cap, keep, log_keep, cast)
             other, alternate = allowed, expected
             if precision is None:
-                other, alternate, _ = _rule(a, c, cap, log_keep, _f32)
+                other, alternate, _ = _rule(a, c, cap, keep, log_keep, _f32)
             if allowed != other:
                 findings.append(Finding("UNKNOWN", "correction_mask", spot, reason=unclear))
             elif stays != allowed:
