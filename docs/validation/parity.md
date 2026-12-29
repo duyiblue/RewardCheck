@@ -2,7 +2,7 @@
 
 [Use the check](../parity.md) · [All 93 bugs](parity-bugs.md) · [Raw results](parity.json) · [Sample cases](../../examples/parity) · [Run it again](#run-it-again)
 
-Does the [parity check](../parity.md) find real defects, and does it leave sound runs alone? Four kinds of evidence answer that. They are counted separately because they prove different things. Everything ran on CPUs on December 26 and 27, 2026.
+Does the [parity check](../parity.md) find real defects, and does it leave sound runs alone? The table summarizes four CPU experiments from December 26 and 27, 2026. A [separate GPU replay](#offline-gpu-replay) below checks the revised reporting rules.
 
 | Evidence | What ran | Result |
 |---|---|---|
@@ -11,13 +11,33 @@ Does the [parity check](../parity.md) find real defects, and does it leave sound
 | [Injected faults](#injected-faults) | A trained mixture-of-experts model with 5M parameters | 24 of 24 sound runs pass, 40 of 42 faulty ones fail |
 | [Numerical stress](#numerical-stress) | 4,500 simulated batches | No false alarm in 660 healthy batches of 1,024 tokens or more |
 
-These are archived measurements from [714f397](https://github.com/tomtommyyuan/RewardCheck/tree/714f397). Subsequent checks treat a mean shift alone as UNKNOWN and retain the suggested next measurement. The live, injected and stress counts below use the earlier rule. The historical captures remain regression fixtures. It was improved after each blind run below, and the blind numbers are lower. Gaps are differences between two log probabilities. *p99* is the gap that 99% of the tokens stay within.
+These are archived measurements from [714f397](https://github.com/tomtommyyuan/RewardCheck/tree/714f397). Subsequent checks treat a mean shift alone as UNKNOWN and retain the suggested next measurement. The live, injected and stress counts below use the earlier rule. The historical captures remain regression fixtures. The check was improved after each blind run below, and the blind numbers are lower. Gaps are differences between two log probabilities. *p99* is the gap that 99% of the tokens stay within.
+
+## Offline GPU replay
+
+Run `rewardcheck parity demo` to check the [96-token fixture](../../src/rewardcheck/parity/qwen.json) with only the installed package. The command checks the same response twice. The first comparison deliberately declares temperature 1 and supplies only raw scores. The second adds the processed scores at temperature 0.7. A successful reproduction exits 0. The demo uses one prompt, a 96-token minimum, p99 of 0.15 nat and a 5% tail limit beyond a factor of two. These are illustrative limits.
+
+The fixture contains only selected-token scores from Qwen3-0.6B revision `c1899de289a04d12100db370d81485cdf75e47ca`, batch 30, row 0, sampling seed 107729. We matched prompt IDs and all response IDs across raw and processed vLLM 0.11.0 runs. The trainer column comes from a separate frozen Transformers 4.57.1 forward pass. Scores are stored as natural logarithms. Position 4 has the largest absolute gap between recorded and sampling log probabilities.
+
+The wider replay covered Qwen3-0.6B and SmolLM2-135M in FP16 on a single V100 with PyTorch 2.8.0. Each model and score mode used four calibration batches with different seeds. They shared an engine process. For the temperature and top-p comparisons, 280 of 288 responses matched in full across runs. The same controls appear in several comparisons.
+
+| Comparison | Result across the two models |
+|---|---|
+| Raw scores with engine prefill and frozen recomputation, temperature 1 | 40/40 batches of 96-token responses and 12/12 of 256-token responses passed |
+| Temperature 0.7 or top-p 0.95, falsely declared unmodified, matching responses only | 24/24 passed on raw scores alone with sampling UNKNOWN. Adding processed scores gave 24/24 sampling failures |
+| Unmodified generation with both scores and an identical trainer repeat | 4/4 passed |
+| Only the trainer rescored at 0.7, with engine prefill available | 40/40 failed and recommended checking temperature first |
+| One injected threefold change at response position 47 in one row per healthy batch | 0/40 detected by the calibrated limits. Manual limits of 0.15, 5% and `--max-gap 1.0` detected 40/40 |
+
+Paired responses may favor easy-to-reproduce sequences. These are diagnostics on frozen models. They do not test an optimizer step, distributed synchronization or routing replay.
 
 ## Real bugs
 
 Three agents searched the history of ten projects for fixes to log probability bugs. They read each diff and wrote a script that runs the upstream code from the commit before the fix and from the fix. That gave [71 cases for 70 fixes](parity-bugs.md). Another 23 fixes were read but not run. The agents were told not to look at this repository, and they labeled every capture before anything was judged. Of the 142 captures, 71 are sound, 62 are faulty and 9 hold too little evidence for a verdict.
 
 The check and its limits, p99 0.15 and 5% of tokens beyond a factor of two, were frozen and hashed first. The verdicts were stored before the labels were opened. After each group the code was improved, so only the first look at a group counts as blind. The scripts run one or a few prompts, so one prompt and four tokens are enough for a verdict here. The defaults ask for 8 and 256.
+
+Rechecking the fixtures with the revised code, including prefill where recorded, gives 71 healthy passes and 61 of 62 fault detections with the short-fixture settings and equal revisions declared. The remaining fault is UNKNOWN. Keeping the recorded revisions and requiring the default sample counts gives 7 healthy passes, 22 fault detections and 40 undecided faults. No labeled fault passed in either comparison. This is a regression test on known cases.
 
 | Group | Captures | Blind | Blind, equal weights declared | Archived code, equal weights declared |
 |---|---:|---|---|---|

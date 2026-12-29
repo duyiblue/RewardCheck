@@ -70,6 +70,25 @@ Return `None` from the metric wherever the grader abstains. [Run the example](do
 
 An LLM trainer assumes that its tokens were sampled from the policy it is about to update. A weight update that never arrived, scores shifted by one token or a forgotten top-p breaks that, and no error is raised. `rewardcheck parity` compares the engine's log probability of every sampled token with the trainer's.
 
+**Can two scores agree and still describe the wrong sampling policy?** After installation, replay a [Qwen3 response](docs/validation/parity.md#offline-gpu-replay) on CPU. No model download or login is needed.
+
+```bash
+rewardcheck parity demo
+```
+
+```text
+Raw scores only   PASS
+  scores=PASS sampling=UNKNOWN correction=NOT_CHECKED
+
+Add sampling scores   FAIL
+  scores=PASS sampling=FAIL correction=NOT_CHECKED
+```
+
+At token 4 the engine and frozen trainer give nearly identical probabilities, 0.04142% and 0.04140%. At the actual sampling temperature of 0.7 the probability is **0.00440%**. The demo intentionally replays a log that claims temperature 1. A raw score check alone cannot catch that mistake.
+
+<details>
+<summary>Check a saved case where the sampling scores are missing</summary>
+
 In this [sample](examples/parity), the engine used top-p 0.95 and nobody recorded it. The gaps between the two scores are as small as in a healthy run.
 
 ```bash
@@ -85,6 +104,10 @@ UNKNOWN [arrays, A engine vs C trainer, responses=8, tokens=768, weights=7, limi
 ```
 
 The shift suggests filtering, but sample selection could also produce it. To check the sampling claim directly, [record raw and processed scores](docs/parity.md#another-trainer). The report ends with **the next measurement to take**. It returns UNKNOWN when the evidence cannot support a verdict, for example when nobody recorded which weights each side held. [Capture a batch from verl, slime or your own trainer](docs/parity.md#capture-a-batch).
+
+</details>
+
+[Check your own batch](docs/parity.md#capture-a-batch) · [Choose limits](docs/parity.md#set-the-limits) · [Check loss correction](docs/parity.md#check-the-correction-that-reaches-the-loss)
 
 The check was tested on upstream code from before and after [70 real fixes](docs/validation/parity-bugs.md) in verl, vLLM, SGLang, TRL and six other projects. With equal weights declared and the minimum reduced to one prompt and four tokens for these short fixtures, all 71 sound captures pass and 61 of 62 faulty ones fail. The last one stays undecided. [Read how it was tested](docs/validation/parity.md), including the blind runs, a live vLLM engine and what it misses.
 

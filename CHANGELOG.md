@@ -10,6 +10,12 @@
 
 ### Log probability parity
 
+- Replay a paired Qwen3 example offline with `rewardcheck parity demo`. Reports separate score agreement, sampling evidence and loss correction. A mean-ratio shift alone now gives UNKNOWN. Use `selected=True` for responses retained by outcome.
+- Rebuild calibrated limits with distinct `run_id` values to detect reused captures. Old limits remain readable. Use `baseline --holdout` to check new healthy data before saving or `check --max-gap` with manual limits to bound a single token.
+- Repeat `check` and `plan` to migrate previous worklists. Plan format 2 binds the recorded inputs, pre-update evidence, repeats and limits. Invalid control runs can no longer certify replay.
+- Require both score columns, compare verl forward inputs, check active weight versions and preserve anonymous token equality when sharing. Review retained evidence before posting a case.
+- Correction checks reject invalid masks and weights, compare small weights by relative error and accept `precision` and verl's original `inverse_keep` bounds.
+
 - Compare the inference engine's log probability of every sampled token with the trainer's using [`rewardcheck.parity`](docs/parity.md) or `rewardcheck parity check`. The report names the first token out of limits in each response and the next measurement to take.
 - A pass needs evidence. Missing weight versions, copied scores, sampling options that are not raw, uncalibrated limits, too few prompts and a mask that hides disagreeing tokens return `UNKNOWN`.
 - Read batches from verl, slime or plain arrays. An [opt-in patch](patches/verl-capture.patch) lets verl's own diagnostic script save a capture.
@@ -36,7 +42,7 @@
 ### Testing and packaging
 
 - Added [upstream checks](CONTRIBUTING.md#check-against-upstream-code) for PureJaxRL, MAPPO and NVIDIA NeMo RL, and [opt-in CUDA tests](CONTRIBUTING.md#cuda-checks) for PPO, A2C, RecurrentPPO and tensor inputs.
-- The package now installs a `rewardcheck` command. Its size limit moved from 2,200 to 5,500 lines.
+- The package now installs a `rewardcheck` command. Separate Python source budgets allow 2,100 lines for core and CLI and 4,000 for parity.
 - Tested the base package on Python 3.10 through 3.14. The optional dependencies start at `stable-baselines3>=2.0.0` and `trl>=1.6.0`.
 - Adopted the [Apache License 2.0](LICENSE). Both the wheel and source distribution include the license and README metadata.
 - Added a [trainer guide](docs/README.md), [security guidance](SECURITY.md) and issue forms for bug reports and framework requests.
