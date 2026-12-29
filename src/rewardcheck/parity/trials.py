@@ -26,8 +26,15 @@ CERTIFIED, UNCHANGED = "COMPATIBLE_ON_PROBES", "KEEP_ORIGINAL"
 PRODUCTS = ("report.json", "trials.jsonl", "recipe.patch", "replay.json")
 TRIO = ("control", "replay", "rollback")
 STORED = ("--load-debug-rollout-data", "--debug-train-only")  # slime starts no engine then
-# The checks of this package that judge what a loss is computed from, by the start of their name.
-LOSS = ("advantage", "group_baseline", "gae_local", "correction", "token_broadcast", "finite")
+# Only actual numerical checks can establish a pass. Error-only checks can still disprove it.
+LOSS = ("advantage", "group_baseline", "gae_local", "correction")
+LOSS_ERRORS = (
+    "correction_input",
+    "correction_mask",
+    "correction_weight",
+    "token_broadcast",
+    "finite",
+)
 
 
 def _unlike(ours: Trace, theirs: Trace, *free: str) -> list[str]:
@@ -369,7 +376,9 @@ def verify_r3(
         late = judge("after_update", validation.after_update, changed=True, updated=True)
         say(late.status, "after_update", late.findings[0].reason)
     loss = validation.loss_inputs
-    if loss and not any(finding.check.startswith(LOSS) for finding in loss.findings):
+    if loss and not any(
+        f.check in LOSS or (f.status != "PASS" and f.check in LOSS_ERRORS) for f in loss.findings
+    ):
         loss = None  # it checked something else
     for shown, claim in (
         (validation.update_finite, "the update is finite"),

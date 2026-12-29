@@ -170,8 +170,7 @@ class Plan:
         home, gate = Path(path).parent / data["case"], Gate(**data["gate"])
         case = load(home)
         before = bound_before(home, data, "plan")
-        later = rescored(home if home.is_dir() else home.parent)
-        result = check(case, gate=gate, before=load(before) if before else None, **later)
+        result = check_saved(case, home, gate, before)
         todo = plan(case, result, **{name: data[name] for name in _ASKED})
         if any(data.get(name) != value for name, value in todo._worklist().items()):
             raise ValueError("the case or this file changed since the plan was made, plan again")
@@ -179,6 +178,15 @@ class Plan:
 
 
 _ASKED = ("allow", "buckets", "min_throughput", "max_peak_gib")  # what a plan was asked to hold
+
+
+def check_saved(case: Trace, path: Path, gate: Gate | None, before: Path | None) -> Result:
+    """Check and plan use the same measurements on both sides of an update."""
+    later = rescored(path if path.is_dir() else path.parent)
+    if before is None:
+        return check(case, gate=gate, **later)
+    prior = rescored(before if before.is_dir() else before.parent)
+    return check(case, gate=gate, before=load(before), before_later=prior, **later)
 
 
 def _digest(value: Any) -> str:

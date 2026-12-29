@@ -1890,3 +1890,23 @@ def test_saving_a_python_plan_cannot_silently_drop_the_pre_update_run(tmp_path):
         todo.save(plan, tmp_path / "case")
     todo.save(plan, tmp_path / "case", before=tmp_path / "before")
     assert parity.Plan.load(plan).result.next_probe == "resync_same_revision_and_rescore"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["finite_dummy", "advantage_debug", "correction_weight", "finite", "token_broadcast"],
+)
+def test_loss_receipts_cannot_pass_on_a_prefix_or_an_error_only_check(name):
+    cluster = Cluster()
+    cluster.answers["after_update"]["loss_inputs"] = {
+        "findings": [{"status": "PASS", "check": name}]
+    }
+    verdict = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (verdict.status, verdict.label) == ("UNKNOWN", "KEEP_ORIGINAL")
+    assert "not shown: the loss inputs" in str(verdict)
+
+
+@pytest.mark.parametrize("name", ["advantage", "group_baseline", "gae_local", "correction"])
+def test_loss_receipts_require_a_known_numerical_check(name):
+    assert certify(loss_inputs=Report((Finding("PASS", name),))).ok
+    assert certify(loss_inputs=Report((Finding("FAIL", name),))).status == "FAIL"

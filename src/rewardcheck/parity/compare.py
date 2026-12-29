@@ -579,19 +579,26 @@ def check(
     prefill_again: Mapping[str, Any] | None = None,
     actor_again: Mapping[str, Any] | None = None,
     before: Trace | None = None,
+    before_later: Mapping[str, Any] | None = None,
 ) -> Result:
     """Judge the trainer's scores against the engine's, then name the next useful measurement.
 
     prefill is B, one (score, token ID) pair per response token. It says which side moved, and it
     has to agree as well where the two sides do. prefill_again is a second prefill and actor_again
     a second frozen pass of the trainer, one score per token. All three may leave samples out.
-    before is the same job captured before its first update. A run without top-p says nothing
-    about a job with it, so options are compared with job_options where the context holds both.
+    before is the same job captured before its first update. Pass its prefill, prefill_again
+    and actor_again under those names in before_later. A run without top-p says nothing about
+    a job with it, so options are compared with job_options where the context holds both.
     """
+    if before_later is not None and (
+        before is None or set(before_later) - {"prefill", "prefill_again", "actor_again"}
+    ):
+        raise ValueError("before_later takes repeat measurements of the before capture")
     # That run may well be one of those the limits come from.
-    earlier = (
-        None if before is None else _compare(before, gate and replace(gate, runs=(), captures=()))
-    )
+    earlier = None
+    if before is not None:
+        face = gate and replace(gate, runs=(), captures=())
+        earlier = _compare(before, face, **(before_later or {}))
     result = _compare(trace, gate, prefill, prefill_again, actor_again, earlier)
     differs, metrics = job_differs(trace), dict(result.metrics)
     if earlier and metrics and earlier.metrics:
@@ -599,8 +606,11 @@ def check(
     selected = (
         "selected responses only; mean-ratio diagnostic skipped" if trace.evidence.selected else ""
     )
+    prior = ""
+    if before_later and earlier and not earlier.ok:
+        prior = f"pre-update comparison {earlier.status}, see {earlier.next_probe}"
     return replace(
-        result, note=_joined(result.note, _longer(trace, gate), untested(differs), selected),
+        result, note=_joined(result.note, prior, _longer(trace, gate), untested(differs), selected),
         metrics=metrics, evidence=trace.evidence, job_differs=differs,
         responses=_responses(trace, gate) if metrics else {},
     )  # fmt: skip

@@ -267,3 +267,51 @@ def test_a_stale_report_cannot_authorize_a_new_worklist(tmp_path, capsys, change
     assert "run check and plan again" in capsys.readouterr().err
     assert main([*check, "--before", early]) == 1
     assert main(plan) == 2 and output.exists()
+
+
+@pytest.mark.parametrize("name", ["prefill", "prefill_again", "actor_again"])
+def test_pre_update_and_baseline_judgments_read_all_repeat_scores(tmp_path, capsys, name):
+    early = save(tmp_path / "early")
+    late = save(tmp_path / "late", seed=3, size=1.0)
+    case = parity.load(early)
+    path = tmp_path / "early" / f"{name}.json"
+
+    def record(gap):
+        if name == "actor_again":
+            data = {row.key: [x - gap for x in row.actor] for row in case.rows}
+        else:
+            data = {
+                r.key: [(x - gap, t) for x, t in zip(r.rollout, r.tokens, strict=True)]
+                for r in case.rows
+            }
+        path.write_text(json.dumps(data))
+
+    record(0)
+    limits = str(tmp_path / "limits.json")
+    baseline = ["parity", "baseline", early, "--output"]
+    assert main([*baseline, limits]) == 0
+    check = ["parity", "check", late, "--baseline", limits, "--before", early]
+    assert main(check) == 1
+    assert "resync_same_revision_and_rescore" in capsys.readouterr().out
+
+    # A and C still match on the pre-update case. The saved measurement contradicts them.
+    record(5)
+    refused = tmp_path / "refused.json"
+    assert main([*baseline, str(refused)]) == 3 and not refused.exists()
+    assert "cannot calibrate on this run with repeat scores" in capsys.readouterr().err
+    assert main(check) == 1
+    text = capsys.readouterr().out
+    assert "pre-update comparison" in text and "resync_same_revision_and_rescore" not in text
+    plan = tmp_path / "plan.json"
+    assert main(["parity", "plan", late, "--output", str(plan)]) == 0
+    reopened = parity.Plan.load(plan)
+    assert reopened.result.next_probe == "collect_prefill_B_and_repeats"
+    assert "pre-update comparison" in reopened.result.note
+
+
+def test_early_repeats_must_name_a_capture_and_a_known_measurement(tmp_path):
+    case = parity.load(save(tmp_path / "case"))
+    with pytest.raises(ValueError, match="before_later"):
+        parity.check(case, before_later={"prefill": {}})
+    with pytest.raises(ValueError, match="before_later"):
+        parity.check(case, before=case, before_later={"other": {}})

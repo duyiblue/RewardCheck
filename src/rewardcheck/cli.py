@@ -7,12 +7,13 @@ import json
 import sys
 import traceback
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
 from . import parity
 from .parity.compare import PROMPTS
-from .parity.recipe import KINDS, bind_inputs, bound_before
+from .parity.recipe import KINDS, bind_inputs, bound_before, check_saved
 from .parity.storage import rescored
 from .parity.trials import clear
 from .report import debugging
@@ -98,9 +99,7 @@ def _check(args: argparse.Namespace) -> int:
         gate = _limits(args)
     finally:
         report.unlink(missing_ok=True)  # an error must not leave an earlier verdict behind
-    before = parity.load(args.before) if args.before else None
-    later = rescored(_home(args.run))
-    result = parity.check(parity.load(args.run), gate=gate, before=before, **later)
+    result = check_saved(parity.load(args.run), args.run, gate, args.before)
     data = result.as_dict()
     data["inputs"] = bind_inputs(args.run, args.before, data["gate"])
     text = json.dumps(data, indent=1, allow_nan=False)
@@ -112,6 +111,13 @@ def _check(args: argparse.Namespace) -> int:
 def _baseline(args: argparse.Namespace) -> int:
     runs = [parity.load(run) for run in args.runs]
     gate = parity.calibrate(runs, margin=args.margin, min_prompts=args.min_prompts)
+    # Check the repeats against the derived limits before publishing a healthy baseline.
+    face = replace(gate, runs=(), captures=())
+    for path, case in zip(args.runs, runs, strict=True):
+        if later := rescored(_home(path)):
+            report = parity.check(case, gate=face, **later)
+            if not report.ok:
+                raise ValueError(f"cannot calibrate on this run with repeat scores:\n{report}")
     gate.save(args.output)
     print(f"{args.output}: p99 {gate.max_p99:.3g}, {gate.max_tail_rate:.2%} beyond x{gate.ratio:g}")
     return EXIT["PASS"]
@@ -133,8 +139,7 @@ def _plan(args: argparse.Namespace) -> int:
         recorded = bound_before(args.run, data, "report")
         before = before or recorded
     case = parity.load(args.run)
-    earlier = parity.load(before) if before else None
-    result = parity.check(case, gate=gate, before=earlier, **rescored(_home(args.run)))
+    result = check_saved(case, args.run, gate, before)
     todo = parity.plan(
         case, result, allow=args.allow.split(","),
         min_throughput=args.min_throughput, max_peak_gib=args.max_peak_gib,
