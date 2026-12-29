@@ -1097,3 +1097,53 @@ def test_verl_stamps_must_cover_exactly_the_batch_with_whole_nonnegative_steps(w
         case = parity.from_verl(batch, evidence=ev)
         assert case.evidence.rollout_revision is None
         assert parity.check(case, gate=GATE).status == "UNKNOWN"
+
+
+@pytest.mark.parametrize("wrap", [list, Nested])
+def test_verl_full_input_ids_keep_the_prefix_without_separate_prompts(wrap):
+    a, c, ids, prompts = scores(responses=6, tokens=60)
+    engine = [p + r for p, r in zip(prompts, ids, strict=True)]
+    inputs = [row[:] for row in engine]
+    batch = {
+        "input_ids": wrap(inputs),
+        "responses": wrap(ids),
+        "response_mask": wrap([[1] * len(row) for row in ids]),
+        "rollout_log_probs": wrap(a),
+        "old_log_probs": wrap(c),
+    }
+    asked = replace(EVIDENCE, inputs_matched=None)
+    good = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert good.evidence.inputs_matched and parity.check(good, gate=GATE).ok
+    assert parity.from_verl(batch, evidence=asked).evidence.inputs_matched is None
+    for t, label in ((0, "prompt_token=0"), (len(prompts[3]) + 2, "response_token=2")):
+        inputs[3][t] += 1
+        for evidence in (asked, EVIDENCE):
+            bad = parity.from_verl(batch, engine_ids=engine, evidence=evidence)
+            result = parity.check(bad, gate=GATE)
+            assert bad.evidence.inputs_matched is False
+            assert (result.status, result.worst) == ("FAIL", f"sample=3 {label}")
+        inputs[3][t] -= 1
+    engine[3].insert(0, 10001)
+    assert (
+        parity.check(
+            parity.from_verl(batch, engine_ids=engine, evidence=EVIDENCE), gate=GATE
+        ).status
+        == "FAIL"
+    )
+
+
+def test_masked_slime_rows_cannot_establish_or_contradict_the_rollout_version():
+    a, c, ids, prompts = scores()
+    masks = [[int(i != 0)] * len(row) for i, row in enumerate(ids)]
+    rollout, train = slime(a, c, ids, prompts, masks)
+    evidence = replace(EVIDENCE, rollout_revision=None)
+    for row in rollout["samples"][1:]:
+        del row["weight_versions"]
+    case = parity.from_slime(rollout, train, evidence=evidence)
+    assert case.evidence.rollout_revision is None
+    assert parity.check(case, gate=GATE).status == "UNKNOWN"
+    rollout["samples"][0]["weight_versions"] = ["15", "16"]
+    for row in rollout["samples"][1:]:
+        row["weight_versions"] = ["17"]
+    case = parity.from_slime(rollout, train, evidence=evidence)
+    assert case.evidence.rollout_revision == "17" and not case.problems

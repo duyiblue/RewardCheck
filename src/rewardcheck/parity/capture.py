@@ -506,7 +506,9 @@ def _verl_inputs(trace: Trace, inputs: Any, engine: Any, attention: Any) -> Trac
             if kept is not None:
                 fed = [x for x, use in zip(fed, kept, strict=True) if use]
             if row.context is None:
-                fed = fed[-size:]
+                # input_ids still contains the full prefix when the prompts column is
+                # absent. Keep it for comparison with the independent engine record.
+                before = tuple(fed[:-size])
             split = _divergence(
                 row.key,
                 fed,
@@ -518,10 +520,11 @@ def _verl_inputs(trace: Trace, inputs: Any, engine: Any, attention: Any) -> Trac
                 found.append(split)
                 continue
         recorded = engine[i] if engine is not None else None
-        compared &= recorded is not None and row.context is not None
+        compared &= recorded is not None and (row.context is not None or bool(before))
         if recorded is not None:
-            end = size if kept is not None else _end(row.mask)
-            theirs = recorded if row.context is not None else recorded[-end:]
+            full = row.context is not None or inputs is not None
+            end = size if kept is not None or inputs is not None else _end(row.mask)
+            theirs = recorded if full else recorded[-end:]
             split = _divergence(
                 row.key,
                 theirs,
@@ -731,10 +734,10 @@ def from_slime(
         if any(marks):
             stamped |= bool(parts)
             silent |= not stamps or None in stamps
-        if len(versions) > 1:
-            spans = ", ".join(sorted(versions))
-            problems.append(_unknown(f"one response spans weight versions {spans}", place(key)))
-        revisions |= versions
+            if len(versions) > 1:
+                spans = ", ".join(sorted(versions))
+                problems.append(_unknown(f"one response spans weight versions {spans}", place(key)))
+            revisions |= versions
         rows += [row] if row else []
     steps = _steps(train)
     problems += _contradictions(evidence, revisions, steps)
