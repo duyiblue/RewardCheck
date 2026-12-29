@@ -1668,6 +1668,40 @@ def test_a_rounded_log_ratio_needs_the_precision_only_at_an_ambiguous_boundary(r
         parity.check_correction(case, precision="float16", **args)
 
 
+@pytest.mark.parametrize("rule", ["keep", "inverse_keep", "cap"])
+def test_a_single_precision_must_explain_every_response(rule):
+    z = 0.6931471824645996  # exp(z) rounds to 2 in float32, but exceeds 2 in float64
+    case = trace([[-z], [-z], [-1]], [[0], [0], [-1]])
+    key, inside = ("weights", 2) if rule == "cap" else ("mask", 1)
+    for a, b in ((0, inside), (inside, 0), (inside, inside), (0, 0)):
+        kwargs = {key: [[a], [b], [1]], rule: (0.5, 2)}
+        report = parity.check_correction(case, **kwargs)
+        if a != b:
+            assert report.status == "FAIL"
+            assert report.findings[0].check == "correction_precision"
+            assert "sample=0" in str(report) and "sample=1" in str(report)
+        else:
+            assert report.status == "UNKNOWN"
+            dtype = "float32" if a else "float64"
+            assert parity.check_correction(case, precision=dtype, **kwargs).ok
+
+
+def test_a_mask_and_weight_cannot_require_different_precisions_at_one_token():
+    z = 0.6931471824645996
+    case = trace([[-z]], [[0]])
+    args = {"mask": [[1]], "keep": (0.5, 2), "cap": (0.5, 2)}
+    assert parity.check_correction(case, weights=[[2]], **args).status == "UNKNOWN"
+    report = parity.check_correction(case, weights=[[0]], **args)
+    assert report.status == "FAIL" and report.findings[0].check == "correction_precision"
+    assert "correction_mask" in str(report) and "correction_weight" in str(report)
+
+
+def test_an_unrepresentable_cap_excludes_float32_even_without_a_declared_precision():
+    case = trace([[-1]], [[-1]])
+    assert parity.check_correction(case, weights=[[1e-100]], cap=1e-100).status == "UNKNOWN"
+    assert parity.check_correction(case, weights=[[0]], cap=1e-100).status == "FAIL"
+
+
 @pytest.mark.parametrize("cap", [1e-100, 1e100, (1e-100, 2), (0.5, 1e100)])
 def test_a_cap_must_stay_positive_and_finite_in_the_chosen_precision(cap):
     case = trace([[-1]], [[-1]])

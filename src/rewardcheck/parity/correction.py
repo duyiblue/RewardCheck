@@ -105,8 +105,9 @@ def check_correction(
 
     keep compares the rounded ratio. For verl token_k1, pass its original (low, high)
     as inverse_keep to compare the log ratio directly in the trainer's precision.
-    precision is the dtype used to compute the correction. Without it a decision that depends
-    on rounding at a boundary stays UNKNOWN. All ranges are inclusive and strictly positive.
+    precision is the dtype used for the entire correction. Without it, exactly one matching
+    dtype gives UNKNOWN. If neither explains the batch, the check fails. All bounds are
+    inclusive and strictly positive.
     """
     keys = [row.key for row in trace.rows]
     weights, mask = in_order(weights, keys), in_order(mask, keys)
@@ -126,10 +127,20 @@ def check_correction(
     log_keep = None
     if inverse_keep is not None:
         log_keep = -math.log(inverse_keep[1]), -math.log(inverse_keep[0])
-    if precision == "float32" and cap is not None:
+    # A boundary may fit just one precision. Every such observation must require the same one.
+    required: dict[str, list[Finding]] = {}
+
+    def needs(check: str, spot: str, double: bool) -> None:
+        dtype = "float64" if double else "float32"
+        reason = f"only {dtype} fits here. Specify the correction precision"
+        required.setdefault(dtype, []).append(Finding("UNKNOWN", check, spot, reason=reason))
+
+    if precision != "float64" and cap is not None:
         bounds = cap if isinstance(cap, (tuple, list)) else (cap,)
         if not all(_positive(_f32(x)) for x in bounds):
-            raise ValueError("cap must stay positive and finite in float32")
+            if precision == "float32":
+                raise ValueError("cap must stay positive and finite in float32")
+            needs("correction_input", "cap", True)
 
     def unknown(reason: str) -> Report:
         return Report((Finding("UNKNOWN", "correction_input", reason=reason),), scope)
@@ -163,7 +174,6 @@ def check_correction(
     findings: list[Finding] = []
     changed, dropped, left, total = list[str](), list[str](), 0, 0
     cast = _f32 if precision == "float32" else float
-    unclear = "float32 and float64 disagree at this boundary. Specify the correction precision"
     for row, own, marks in zip(rows, given, after, strict=True):
         touched, remaining = False, 0
         for t, kept in enumerate(row.mask):
@@ -181,7 +191,7 @@ def check_correction(
             if precision is None:
                 other, alternate, _ = _rule(a, c, cap, keep, log_keep, _f32)
             if allowed != other:
-                findings.append(Finding("UNKNOWN", "correction_mask", spot, reason=unclear))
+                needs("correction_mask", spot, stays == allowed)
             elif stays != allowed:
                 reason = f"ratio {ratio:.4g} {'inside' if allowed else 'outside'} the kept range"
                 pair = float(allowed), float(stays)
@@ -193,13 +203,21 @@ def check_correction(
             seen = float(x) if _is_num(x) and _finite(x) else None
             matches = _matches(seen, expected)
             if matches != _matches(seen, alternate):
-                findings.append(Finding("UNKNOWN", "correction_weight", spot, reason=unclear))
+                needs("correction_weight", spot, matches)
             elif not matches:
                 reason = f"weight of a token with ratio {ratio:.4g}"
                 findings.append(Finding("FAIL", "correction_weight", spot, expected, seen, reason))
         changed += [row.key] if touched else []
         dropped += [row.key] if any(row.mask) and not remaining else []
         left += remaining
+    if len(required) == 2:
+        reason = "no single precision explains the batch. " + " and ".join(
+            f"{items[0].check} at {items[0].position} needs {dtype}"
+            for dtype, items in required.items()
+        )
+        findings.insert(0, Finding("FAIL", "correction_precision", reason=reason))
+    elif required:
+        findings.extend(next(iter(required.values())))
     if not left:
         findings.append(Finding("FAIL", "correction_mask", reason="no token reaches the loss"))
     count = f"{len(changed)} of {len(rows)} responses reweighted{_named(changed)}, "
