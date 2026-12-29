@@ -1084,7 +1084,9 @@ def test_steps_that_measured_too_little_are_named(tmp_path):
     late = [*layers, record("router_logits", 2, False)]
     cluster = Cluster(layer_diff={"layers": late, "expected": {"names": "attn"}})
     decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
-    assert "layer_diff: " in decision.note and "amplify" in decision.note, decision.note
+    assert (
+        "layer_diff: " in decision.note and "to fail the comparator is layer=2" in decision.note
+    ), decision.note
     missed = {"layers": layers, "expected": {"names": ["attn"], "layers": [0, 1]}}
     decision = parity.verify(todo, runner=Cluster(layer_diff=missed), budget_gpu_minutes=60)
     assert "layer=1 attn" in decision.trials[1]["layers"]
@@ -1384,12 +1386,27 @@ def test_the_earliest_differing_tensor_is_named(tmp_path):
     late = [*good, record("mlp", 1, False), record("router_logits", 2, False)]
     report = parity.read_layers(report_file(tmp_path, late))
     assert report.status == "FAIL" and report.findings[0].position == "layer=1 mlp"
-    assert "routing can amplify it" in report.note.replace("so routing can", "routing can")
+    assert "first routing tensor to fail the comparator is layer=2 router_logits" in report.note
     first = parity.read_layers([*good, record("router_logits", 1, False)])
-    assert "amplify" not in first.note
+    assert "first routing tensor" not in first.note
     # A replicated rank that disagrees or a logged error is a failure even if the diff passed.
     for extra in ({"errors": [{"kind": "error"}]}, {"replicated_checks": [{"passed": False}]}):
         assert parity.read_layers([record("attn", 0, True, **extra)]).status == "FAIL"
+
+
+def test_route_ids_are_reported_independently_of_numerical_tolerances():
+    ids = {"diff": {"max_abs_diff": 1, "passed": True}}
+    report = parity.read_layers(
+        [
+            record("moe_topk_indices", 3, True, **ids),
+            record("moe_topk_indices", 0, True, **ids),
+            record("attn", 1, False),
+            record("gate_proj", 2, False),  # a feedforward gate does not select experts
+        ]
+    )
+    assert report.findings[0].position == "layer=1 attn"
+    assert "Expert IDs first differ at layer=0 moe_topk_indices" in report.note
+    assert "routing tensor" not in report.note
 
 
 def test_tensors_that_were_not_compared_are_listed():
@@ -1466,7 +1483,7 @@ def test_the_earliest_tensor_is_the_lowest_layer_of_any_rank():
 
     def first(*broken):
         report = parity.read_layers(ranks(*broken))
-        assert f"earliest of {len(broken)} differing tensors among 10 compared" in str(report)
+        assert f"first of {len(broken)} failed comparisons among 10 tensors" in str(report)
         return report.findings[0].position
 
     assert first(("mlp", 2, 0), ("logits", None, 0), ("mlp", 1, 1)) == "layer=1 mlp"
@@ -1645,12 +1662,14 @@ def test_a_report_sglang_wrote_for_two_swapped_experts(tmp_path):
     assert report.status == "FAIL" and report.findings[0].position == "layer=1 mlp_output", report
     assert [finding.status for finding in report.findings] == ["FAIL"], report
     records = [json.loads(line) for line in path.read_text().splitlines()]
-    assert "before the experts differ at layer=2 moe_router_logits" in report.note
+    assert "first routing tensor to fail the comparator is layer=2 moe_router_logits" in report.note
     # Rounding alone already flips a few experts in layer 0, and the comparator passes them.
-    assert ". Some positions use other experts from layer=0 moe_topk_ids on" in report.note
+    assert "Expert IDs first differ at layer=0 moe_topk_ids" in report.note
+    assert "is not where it starts" not in report.note
     healthy = [record for record in records if "layer_id=0" in json.dumps(record)]
     report = parity.read_layers(healthy)
-    assert report.ok and "other experts from layer=0" in report.note, report
+    assert report.ok and "Expert IDs first differ at layer=0" in report.note, report
+    assert "passed the comparator" in str(report)
     report = parity.read_layers(records, names=names, layers=range(5))
     never = [f.position for f in report.findings if f.check == "layer_missing"]
     assert len(never) == 5 and never[0] == "layer=4 attn_output"
