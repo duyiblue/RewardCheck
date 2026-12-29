@@ -55,13 +55,13 @@ def _rule(
     a: float,
     c: float,
     cap: float | tuple[float, float] | None,
-    keep: tuple[float, float] | None,
+    log_keep: tuple[float, float] | None,
     cast: Callable[[float], float],
 ) -> tuple[bool, float, float]:
     """verl compares token_k1 in log space and IcePop on the exponentiated tensor."""
     gap = max(-CLAMP, min(CLAMP, cast(cast(c) - cast(a))))
     ratio = cast(math.exp(gap))
-    allowed = keep is None or cast(math.log(keep[0])) <= gap <= cast(math.log(keep[1]))
+    allowed = log_keep is None or cast(log_keep[0]) <= gap <= cast(log_keep[1])
     if cap is None:
         expected = 1.0
     elif isinstance(cap, (tuple, list)):
@@ -84,6 +84,7 @@ def check_correction(
     cap: float | tuple[float, float] | None = None,
     mask: Any = None,
     keep: tuple[float, float] | None = None,
+    inverse_keep: tuple[float, float] | None = None,
     normalized: bool = False,
     precision: Literal["float32", "float64"] | None = None,
 ) -> Report:
@@ -96,18 +97,31 @@ def check_correction(
     the loss reads another order. The rule is recomputed here from the scores. Correct weights
     soften a mismatch, they do not make the two sides agree.
 
+    For verl token_k1, pass its original (low, high) as inverse_keep. This avoids rounding
+    the boundaries when computing reciprocals for keep.
     precision is the dtype used to compute the correction. Without it a decision that depends
-    on rounding at a boundary stays UNKNOWN. Both ranges are inclusive and strictly positive.
+    on rounding at a boundary stays UNKNOWN. All ranges are inclusive and strictly positive.
     """
     keys = [row.key for row in trace.rows]
     weights, mask = in_order(weights, keys), in_order(mask, keys)
-    scope = f"{trace.origin}, token-level rollout correction, cap={cap}, keep={keep}"
+    rule = f"keep={keep}" if inverse_keep is None else f"inverse_keep={inverse_keep}"
+    scope = f"{trace.origin}, token-level rollout correction, cap={cap}, {rule}"
     if precision not in (None, "float32", "float64"):
         raise ValueError("precision must be float32, float64 or None")
     if precision:
         scope += f", precision={precision}"
-    if not (cap is None or _positive(cap) or _is_pair(cap)) or not (keep is None or _is_pair(keep)):
-        raise ValueError("cap and keep need finite positive bounds, ordered (low, high) for pairs")
+    if keep is not None and inverse_keep is not None:
+        raise ValueError("give either keep or inverse_keep, never both")
+    limits = inverse_keep if inverse_keep is not None else keep
+    if (limits is not None and not _is_pair(limits)) or not (
+        cap is None or _positive(cap) or _is_pair(cap)
+    ):
+        raise ValueError("bounds must be finite positive numbers, ordered (low, high) for pairs")
+    log_keep = None
+    if inverse_keep is not None:
+        log_keep = -math.log(inverse_keep[1]), -math.log(inverse_keep[0])
+    elif keep is not None:
+        log_keep = math.log(keep[0]), math.log(keep[1])
     if precision == "float32" and cap is not None:
         bounds = cap if isinstance(cap, (tuple, list)) else (cap,)
         if not all(_positive(_f32(x)) for x in bounds):
@@ -120,9 +134,9 @@ def check_correction(
         return unknown("batch-normalized weights are not covered, pass them before that step")
     if any(finding.status != "PASS" for finding in trace.problems):
         return unknown("the scores could not be paired, run parity.check first")
-    if (weights is None) != (cap is None) or (cap is None and keep is None):
+    if (weights is None) != (cap is None) or (cap is None and limits is None):
         return unknown("the rule needs weights with their cap, a mask with its keep range, or both")
-    if keep is not None and mask is None:
+    if limits is not None and mask is None:
         return unknown("a rejection rule needs the mask it produced")
     if coarse := _coarse("the weights", weights):
         return unknown(coarse)
@@ -158,10 +172,10 @@ def check_correction(
                     findings.append(Finding("FAIL", "correction_mask", spot, 0, 1, reason))
                 continue
             a, c = row.rollout[t], row.actor[t]
-            allowed, expected, ratio = _rule(a, c, cap, keep, cast)
+            allowed, expected, ratio = _rule(a, c, cap, log_keep, cast)
             other, alternate = allowed, expected
             if precision is None:
-                other, alternate, _ = _rule(a, c, cap, keep, _f32)
+                other, alternate, _ = _rule(a, c, cap, log_keep, _f32)
             if allowed != other:
                 findings.append(Finding("UNKNOWN", "correction_mask", spot, reason=unclear))
             elif stays != allowed:

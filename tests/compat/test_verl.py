@@ -276,10 +276,25 @@ def test_rollout_correction_at_inclusive_thresholds(precision, upper, rule):
     if upper == 1.02:
         # One float32 step above log(1.02) still rounds to 1.02 in the exp domain.
         assert bool(selected[0, 3]) == (rule == "cap")
-    args = {"mask": mask, "weights": weights, rule: (0.5, upper), "precision": precision}
+    bounds = {"cap": (0.5, upper)} if rule == "cap" else {"inverse_keep": (1 / upper, 2.0)}
+    args = {"mask": mask, "weights": weights, "precision": precision, **bounds}
     report = parity.check_correction(case, **args)
     assert report.ok, report
     selected[0, 2] = 0
     changed = parity.check_correction(case, **args)
     assert changed.status == "FAIL"
     assert [f.position for f in changed.findings] == ["sample=0 response_token=2"]
+
+
+def test_token_k1_at_a_float64_threshold_that_changes_on_inversion():
+    import torch
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_rejection_mask
+
+    low, high = 0.95, 1.04
+    a = torch.tensor([[math.log(low), 0.0]], dtype=torch.float64)
+    c = torch.tensor([[0.0, -math.log(high)]], dtype=torch.float64)
+    mask, _ = compute_rollout_rejection_mask(c - a, torch.ones_like(c), "token_k1", f"{low}_{high}")
+    assert mask.tolist() == [[1.0, 1.0]]
+    case = parity.from_arrays(rollout=a, actor=c)
+    report = parity.check_correction(case, mask=mask, inverse_keep=(low, high), precision="float64")
+    assert report.ok, report

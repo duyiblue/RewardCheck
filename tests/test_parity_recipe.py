@@ -1663,6 +1663,20 @@ def test_a_cap_must_stay_positive_and_finite_in_the_chosen_precision(cap):
         parity.check_correction(case, weights=[[0]], cap=cap, precision="float32")
 
 
+def test_an_inverse_ratio_preserves_the_exact_log_bound_for_token_k1():
+    low, high = 0.95, 1.04
+    # 1 / (1 / 0.95) rounds to 0.9500000000000001. Use the original boundary.
+    case = trace([[math.log(low), 0]], [[0, -math.log(high)]])
+    rule = {"inverse_keep": (low, high), "precision": "float64"}
+    assert parity.check_correction(case, mask=[[1, 1]], **rule).ok
+    assert parity.check_correction(case, mask=[[0, 1]], **rule).status == "FAIL"
+    assert parity.check_correction(case, **rule).status == "UNKNOWN"
+    with pytest.raises(ValueError, match="either keep or inverse_keep"):
+        parity.check_correction(case, keep=(0.5, 2), mask=[[1, 1]], **rule)
+    with pytest.raises(ValueError, match="finite positive"):
+        parity.check_correction(case, mask=[[1, 1]], inverse_keep=(0, 2))
+
+
 def test_the_count_of_a_correction_leaves_out_what_was_masked_before():
     case = trace([[-1.0] * 2] * 4, [[-1.0] * 2, [0.0] * 2, [-1.0] * 2, [0.0] * 2], mask=[
         [1, 1], [1, 1], [0, 0], [1, 0],
