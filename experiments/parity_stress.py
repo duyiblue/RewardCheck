@@ -55,7 +55,7 @@ class Batch:
         scale = np.where(self.rng.random(len(self.engine)) < 0.004, 0.6, 0.02)
         return self.rng.normal(size=self.engine.shape) * scale[:, None]
 
-    def trace(self, revision: str | None) -> parity.Trace:
+    def trace(self, revision: str | None, run_id: str | None = None) -> parity.Trace:
         z = self.engine + self.noise()
         draw, store = log_softmax(z / self.drawn), log_softmax(z / self.stored)
         if self.top_p < 1:
@@ -71,7 +71,13 @@ class Batch:
         self.edit(rows[0], rows[1])
         prompts = [self.rng.integers(0, 99, self.rng.integers(5, 400)).tolist() for _ in self.sizes]
         evidence = parity.Evidence(
-            revision, revision, "frozen_recompute", True, True, environment="simulated"
+            revision,
+            revision,
+            "frozen_recompute",
+            True,
+            True,
+            environment="simulated",
+            run_id=run_id,
         )
         return parity.from_arrays(
             rollout=rows[0], actor=rows[1], responses=rows[2], prompts=prompts, evidence=evidence
@@ -181,7 +187,10 @@ def count(group: str, name: str, runs: int, seed: int) -> dict[tuple[str, str], 
     recorded, small = group not in ("excused", "never"), group.startswith("small")
     gate = GATE
     if group == "small, calibrated":
-        sound = [batch(np.random.default_rng([99, k]), USUAL).trace("7") for k in range(4)]
+        sound = [
+            batch(np.random.default_rng([99, k]), USUAL).trace("7", f"baseline-{k}")
+            for k in range(4)
+        ]
         gate = parity.calibrate(sound)
     seen: dict[tuple[str, str], Counter[str]] = {}
     for k in range(runs):
@@ -189,7 +198,7 @@ def count(group: str, name: str, runs: int, seed: int) -> dict[tuple[str, str], 
         shape = SHAPES[rng.integers(0 if group == "healthy" else 1, len(SHAPES))]
         b = batch(rng, USUAL if small else shape)
         change(b)
-        report = parity.check(b.trace("7" if recorded else None), gate=gate)
+        report = parity.check(b.trace("7" if recorded else None, f"{seed}-{k}"), gate=gate)
         if group == "healthy":
             tokens = report.metrics["all tokens"].tokens
             name = "under 256 tokens" if tokens < 256 else "256 to 1,023 tokens"

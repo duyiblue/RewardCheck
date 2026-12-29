@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import struct
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -11,11 +13,13 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from ..report import Finding, Report
-from .capture import FROZEN, START, Evidence, Row, Trace, alike, by_name, effective, place
+from .capture import FROZEN, Evidence, Row, Trace, job_differs, place
+from .storage import _measurements
 from .triage import (
     ALIGN,
     CHANCE,
     CLUSTER,
+    CROSS,
     INVALID,
     LEVELS,
     NO_PREFILL,
@@ -54,15 +58,23 @@ class Gate:
     source: str = "engineering limits"
     runs: tuple[str, ...] = ()  # the healthy runs they come from, which they cannot judge
     longest: int | None = None  # tokens of the longest prompt with its response in those runs
+    captures: tuple[str, ...] = ()  # score fingerprints independent of run names and row order
 
     def __post_init__(self) -> None:
         if not (0 < self.max_p99 < math.inf and 0 <= self.max_tail_rate < 1):
             raise ValueError("a gate needs max_p99 > 0 and max_tail_rate in [0, 1)")
         if not (1 < self.ratio < math.inf and self.min_tokens >= 1 and self.min_prompts >= 1):
             raise ValueError("a gate needs ratio > 1, min_tokens >= 1 and min_prompts >= 1")
-        if self.max_gap is not None and not self.max_gap >= self.tail:
-            raise ValueError("max_gap cannot be tighter than log(ratio)")
+        if self.max_gap is not None and not self.tail <= self.max_gap < math.inf:
+            raise ValueError("max_gap must be finite and at least log(ratio)")
         object.__setattr__(self, "runs", tuple(self.runs))
+        object.__setattr__(self, "captures", tuple(self.captures))
+        if self.captures and (
+            len(set(self.captures)) != len(self.captures)
+            or len(self.runs) != len(self.captures)
+            or len(set(self.runs)) != len(self.runs)
+        ):
+            raise ValueError("calibration needs distinct run IDs and distinct score captures")
 
     @property
     def tail(self) -> float:
@@ -108,6 +120,17 @@ class Result(Report):
     evidence: Evidence | None = None  # as the capture recorded it
     job_differs: tuple[str, ...] = ()  # options of the job that this run did not have
     responses: Mapping[str, Mapping[str, float | None]] = field(default_factory=dict)
+    sampling: str = "UNKNOWN"  # agreement with recorded post-sampling scores on active tokens
+
+    # Private check-time identities, excluded from public reports and verdict comparisons.
+    _inputs: tuple[str, str] = field(default=("", ""), compare=False, repr=False)
+    _before: tuple[str, str] | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def coverage(self) -> dict[str, str]:
+        """Keep a score verdict separate from sampling evidence and loss correction."""
+        scores = Report(tuple(f for f in self.findings if f.check != "parity_sampling"))
+        return {"scores": scores.status, "sampling": self.sampling, "correction": "NOT_CHECKED"}
 
     def as_report(self) -> Report:
         return Report(self.findings, self.boundary, self.note)
@@ -116,6 +139,7 @@ class Result(Report):
         recorded = asdict(self.evidence) if self.evidence else {}
         return {
             "status": self.status,
+            "coverage": self.coverage,
             "scope": self.boundary,
             "evidence": {name: value for name, value in recorded.items() if value is not None},
             "job_differs": self.job_differs,
@@ -130,7 +154,8 @@ class Result(Report):
         }
 
     def __str__(self) -> str:
-        text = super().__str__()
+        details = " ".join(f"{name}={status}" for name, status in self.coverage.items())
+        text = f"{super().__str__()}\n  coverage: {details}"
         return f"{text}\n  next: {self.next_probe}" if self.next_probe else text
 
 
@@ -157,6 +182,15 @@ def _slices(rows: Sequence[Row], spots: Sequence[Spot]) -> dict[str, list[int]]:
         if rows[i].bucket:
             buckets[f"bucket {rows[i].bucket}"].append(n)
     return {name: group for name, group in (groups | buckets).items() if group}
+
+
+def _measure(
+    rows: Sequence[Row], spots: Sequence[Spot], gaps: Sequence[float], tail: float
+) -> tuple[dict[str, list[int]], dict[str, Stats]]:
+    groups = _slices(rows, spots)
+    metrics = {"all tokens": _stats(gaps, tail)}
+    metrics |= {name: _stats([gaps[n] for n in group], tail) for name, group in groups.items()}
+    return groups, metrics
 
 
 def _densest(flags: Sequence[bool], weight: int) -> tuple[int, int, int]:
@@ -252,9 +286,11 @@ def _left_out(rows: Sequence[Row]) -> tuple[list[Finding], str, tuple[Row, ...]]
     filler = {a for a, n in times.items() if n > 1 and 2 * n >= len(hidden)}
     for (i, t, a, _), (*_, b, _), (j, u, c, _) in zip(hidden, hidden[1:], hidden[2:], strict=False):
         filler |= {a} if a == b == c and (i, t + 2) == (j, u) else set()
+    # Rejected tokens can share an engine score even when the trainer rounds differently.
+    pairs = Counter((t, a) for _, t, a, c in hidden if is_score(c) and c != 0)
     spots: dict[int, dict[int, float]] = {}
     for i, t, a, c in hidden:
-        if a not in filler:
+        if a not in filler or (pairs[t, a] > 1 and abs(c - a) > LEVELS[0]):
             real = is_score(c) and (abs(c - a) < 0.01 or (c != 0 and fills[c] == 1))
             spots.setdefault(i, {})[t] = c if real else a - UNSCORED
     if not spots:
@@ -272,11 +308,12 @@ def _left_out(rows: Sequence[Row]) -> tuple[list[Finding], str, tuple[Row, ...]]
     i, first = next((i, min(own)) for i, own in spots.items())
     note = f"the mask leaves out {sum(map(len, spots.values()))} tokens the engine scored, the "
     note += f"first at {place(rows[i].key, first)}"
-    whole = list(rows)
+    # This recheck asks about hidden A/C gaps only. A sampling record can omit hidden tokens.
+    whole = [replace(row, processed=None) for row in rows]
     for i, own in spots.items():
         mask = tuple(kept or t in own for t, kept in enumerate(rows[i].mask))
         actor = tuple(own.get(t, c) for t, c in enumerate(rows[i].actor))
-        whole[i] = replace(rows[i], mask=mask, actor=actor, processed=None)
+        whole[i] = replace(whole[i], mask=mask, actor=actor)
     return [], note, tuple(whole)
 
 
@@ -320,15 +357,47 @@ def _drawn(rows: Sequence[Row]) -> list[Finding]:
         for t, (a, x, kept) in enumerate(
             zip(row.rollout, row.processed or (), row.mask, strict=False)
         )
-        if kept and is_score(a) and not abs(x - a) <= 0.005 * max(1, -a)
+        if kept and is_score(a) and (not is_score(x) or abs(x - a) > 0.005 * max(1, -a))
     ]
     if not odd:
+        present = {row.processed is not None for row in rows if any(row.mask)}
+        if len(present) > 1:
+            reason = "processed scores are missing for some active responses"
+            return [Finding("UNKNOWN", "parity_sampling", reason=reason)]
         return []
     key, t, a, x = odd[0]
     reason = f"first of {len(odd)} tokens drawn with other odds than the engine recorded, so a "
     reason += "temperature, a filter or a penalty acted on them"
+    if not is_score(x):
+        reason = f"first of {len(odd)} discrepancies, invalid processed score for a drawn token"
     drawn = x if math.isfinite(x) else None
     return [Finding("FAIL", "parity_sampling", place(key, t), a, drawn, reason)]
+
+
+def _sampling(trace: Trace, result: Result) -> str:
+    if issues := tuple(f for f in result.findings if f.check == "parity_sampling"):
+        return Report(issues).status
+    if not result.metrics or trace.problems:
+        return "UNKNOWN"
+    for row in trace.rows:
+        if any(row.mask) and (row.processed is None or len(row.processed) != len(row.mask)):
+            return "UNKNOWN"
+        if any(kept and not is_score(a) for a, kept in zip(row.rollout, row.mask, strict=True)):
+            return "UNKNOWN"
+    return "PASS"
+
+
+def _capture(trace: Trace) -> str:
+    """Identify a reused measurement even after saving, sharing, renaming or repadding it."""
+    parts = []
+    for row in trace.rows:
+        digest = hashlib.sha256()
+        for a, c, kept in zip(row.rollout, row.actor, row.mask, strict=True):
+            if kept:
+                digest.update(struct.pack("!dd", a or 0.0, c or 0.0))
+        if any(row.mask):
+            parts.append(digest.digest())
+    return hashlib.sha256(b"".join(sorted(parts))).hexdigest()
 
 
 def _shortfall(
@@ -343,7 +412,9 @@ def _shortfall(
     if gate.environment is not None and gate.environment != here:
         reason = f"the limits come from {gate.environment!r}, this case from {here!r}"
         found.append((reason, "calibrate_on_healthy_runs"))
-    if trace.evidence.run_id in gate.runs:
+    if gate.captures and trace.evidence.run_id is None:
+        found.append(("a calibrated check needs its own run_id", "complete_the_capture"))
+    if trace.evidence.run_id in gate.runs or (gate.captures and _capture(trace) in gate.captures):
         reason = "the limits were taken from this very run"
         found.append((reason, "calibrate_on_healthy_runs"))
     if tokens < gate.min_tokens:
@@ -389,10 +460,9 @@ def _judge(
     findings: list[Finding] = []
     large: set[int] = set()  # tokens to search for large gaps and for small ones
     small: set[int] = set()
+    # _shortfall checks minimum sizes on the original run. Even partial repeats can veto it.
     scopes = {"all tokens": range(len(gaps))} | {
-        name: group
-        for name, group in groups.items()
-        if name.startswith("bucket ") and len(group) >= gate.min_tokens
+        name: group for name, group in groups.items() if name.startswith("bucket ")
     }
     for name, scope in scopes.items():
         stats, spot = metrics[name], "" if name == "all tokens" else name
@@ -473,6 +543,17 @@ def _judge(
     return _Verdict([*findings, *(finding for _, finding in details)], first, hits, limit)
 
 
+def _repeat_rows(trace: Trace, x: Scores, y: Scores) -> tuple[Row, ...]:
+    """Project two measurements onto the tokens they both cover, in response order."""
+    rows = []
+    for i, row in enumerate(trace.rows):
+        mask = tuple((i, t) in x and (i, t) in y for t in range(len(row.mask)))
+        a, c = (tuple(z[i, t] if m else 0.0 for t, m in enumerate(mask)) for z in (x, y))
+        bucket = row.bucket if any(mask) else ""  # later scores may leave samples out
+        rows.append(replace(row, rollout=a, actor=c, mask=mask, bucket=bucket, processed=None))
+    return tuple(rows)
+
+
 def _second_opinion(
     trace: Trace, pairs: Mapping[str, tuple[Scores, Scores]], gate: Gate | None
 ) -> list[tuple[Finding, str]]:
@@ -481,54 +562,37 @@ def _second_opinion(
     # Broken promises about C are reported already and say nothing about B.
     matched = trace.evidence.inputs_matched or None
     evidence = replace(trace.evidence, synchronous=None, inputs_matched=matched)
+    unstable = False  # Test B/B first so neither prefill settles a dispute when they disagree.
     for name, text, probe in (
-        ("A/B", "the engine's prefill B contradicts its own record A", PREFILL),
         ("B/B", "the engine does not repeat its own prefill", "stabilize_engine_then_repeat"),
+        ("A/B", "the engine's prefill B contradicts its own record A", PREFILL),
+        ("A/B1", "the first prefill contradicts A", PREFILL),
+        ("A/B2", "the second prefill contradicts A", PREFILL),
         ("C/C", "the trainer does not repeat its own pass", "stabilize_trainer_then_repeat"),
     ):
-        rows, (x, y) = [], pairs[name]
+        x, y = pairs.get(name, ({}, {}))
         if not x.keys() & y.keys():
             continue
-        for i, row in enumerate(trace.rows):
-            at = [(i, t) for t in range(len(row.mask))]
-            mask = tuple(spot in x and spot in y for spot in at)
-            scored = list(zip(at, mask, strict=True))
-            ours, theirs = (tuple(z[s] if own else 0.0 for s, own in scored) for z in (x, y))
-            bucket = row.bucket if any(mask) else ""  # later scores may leave samples out
-            rows.append(replace(row, rollout=ours, actor=theirs, mask=mask, bucket=bucket))
+        rows = _repeat_rows(trace, x, y)
         # A few later scores cannot fail a run, but they can keep it from passing.
         face = gate and replace(gate, min_tokens=1, min_prompts=1)
-        result = _compare(replace(trace, rows=tuple(rows), evidence=evidence), face)
-        if result.status != "FAIL":
+        result = _compare(replace(trace, rows=rows, evidence=evidence), face)
+        if result.status != "FAIL" and not any(f.check == "parity_mean" for f in result.findings):
             continue
         whole = result.metrics["all tokens"]
         reason = f"{text}: p99 {whole.p99:.3g}, largest {whole.largest:.3g} at {result.worst}"
-        broken = next(f.reason for f in result.findings if f.status == "FAIL")
-        if lead := result.note if result.first else broken:
-            reason += f"; {lead}".replace("trainer", "prefill") if name == "A/B" else ""
+        broken = next(f.reason for f in result.findings if f.status == result.status)
+        prefill = name.startswith("A/")
+        if prefill and (lead := result.note if result.first else broken):
+            reason += f"; {lead}".replace("trainer", "prefill")
         few = gate is not None and whole.tokens < gate.min_tokens
         reason += f", on {whole.tokens} tokens only" if few else ""
         where = next((place(key, t) for key, t in result.first.items()), result.worst)
-        status = "FAIL" if name == "A/B" and not few else "UNKNOWN"
-        check_name = "parity_prefill" if name == "A/B" else "parity_repeat"
+        unstable |= name == "B/B"
+        status = result.status if prefill and not (unstable or few) else "UNKNOWN"
+        check_name = "parity_prefill" if prefill else "parity_repeat"
         found.append((Finding(status, check_name, where, reason=reason), probe))
     return found
-
-
-def job_differs(trace: Trace) -> tuple[str, ...]:
-    """The options this run had where the job it stands for has others, the job's own first."""
-    if isinstance(count := trace.context.get("job_differs"), int) and count > 0:
-        return (f"{count} other option{'s' * (count > 1)}, which this shared copy does not name",)
-    own, job = (
-        by_name(effective(effective(trace.context.get(name)), START))
-        for name in ("options", "job_options")
-    )
-    names = sorted(own | job, key=lambda name: (name not in job, name not in own, name))
-    return tuple(
-        f"{name}={own.get(name, 'unset') or 'set'} instead of {job.get(name, 'unset') or 'set'}"
-        for name in names
-        if job and not alike(own.get(name), job.get(name))
-    )
 
 
 def untested(differs: Sequence[str]) -> str:
@@ -548,25 +612,43 @@ def check(
     prefill_again: Mapping[str, Any] | None = None,
     actor_again: Mapping[str, Any] | None = None,
     before: Trace | None = None,
+    before_later: Mapping[str, Any] | None = None,
 ) -> Result:
     """Judge the trainer's scores against the engine's, then name the next useful measurement.
 
     prefill is B, one (score, token ID) pair per response token. It says which side moved, and it
     has to agree as well where the two sides do. prefill_again is a second prefill and actor_again
     a second frozen pass of the trainer, one score per token. All three may leave samples out.
-    before is the same job captured before its first update. A run without top-p says nothing
-    about a job with it, so options are compared with job_options where the context holds both.
+    before is the same job captured before its first update. Pass its prefill, prefill_again
+    and actor_again under those names in before_later. A run without top-p says nothing about
+    a job with it, so options are compared with job_options where the context holds both.
     """
+    if before_later is not None and (
+        before is None or set(before_later) - {"prefill", "prefill_again", "actor_again"}
+    ):
+        raise ValueError("before_later takes repeat measurements of the before capture")
     # That run may well be one of those the limits come from.
-    earlier = None if before is None else _compare(before, gate and replace(gate, runs=()))
+    earlier = None
+    if before is not None:
+        face = gate and replace(gate, runs=(), captures=())
+        earlier = _compare(before, face, **(before_later or {}))
+    later = {"prefill": prefill, "prefill_again": prefill_again, "actor_again": actor_again}
     result = _compare(trace, gate, prefill, prefill_again, actor_again, earlier)
     differs, metrics = job_differs(trace), dict(result.metrics)
     if earlier and metrics and earlier.metrics:
         metrics["before the update"] = earlier.metrics["all tokens"]
+    selected = (
+        "selected responses only; mean-ratio diagnostic skipped" if trace.evidence.selected else ""
+    )
+    prior = ""
+    if before_later and earlier and not earlier.ok:
+        prior = f"pre-update comparison {earlier.status}, see {earlier.next_probe}"
     return replace(
-        result, note=_joined(result.note, _longer(trace, gate), untested(differs)),
+        result, note=_joined(result.note, prior, _longer(trace, gate), untested(differs), selected),
         metrics=metrics, evidence=trace.evidence, job_differs=differs,
         responses=_responses(trace, gate) if metrics else {},
+        sampling=_sampling(trace, result), _inputs=_measurements(trace, later),
+        _before=_measurements(before, before_later or {}) if before is not None else None,
     )  # fmt: skip
 
 
@@ -606,12 +688,19 @@ def _compare(
     actor_again: Mapping[str, Any] | None = None,
     earlier: Result | None = None,
 ) -> Result:
+    # Sampling problems affect the joint verdict but never invalidate an A/C comparison,
+    # including the derived comparisons against a second prefill or a repeated trainer pass.
+    sampling = [f for f in trace.problems if f.check == "parity_sampling"]
+    if sampling:
+        trace = replace(
+            trace, problems=tuple(f for f in trace.problems if f.check != "parity_sampling")
+        )
     rows, findings = trace.rows, list(trace.problems)
     scope = f"{trace.origin}, A engine vs C trainer, responses={len(rows)}"
     split = next((f for f in findings if f.status == "FAIL"), None)
     if split is not None:  # different inputs, any probability gap would be meaningless
         probe = "fix_first_input_divergence"
-        return Result(tuple(findings), scope, "", split.position, probe, gate=gate)
+        return Result(tuple(findings + sampling), scope, "", split.position, probe, gate=gate)
     probes = ["complete_the_capture"] if findings else []
 
     spots: list[Spot] = []
@@ -634,9 +723,15 @@ def _compare(
     doubts = _doubts(trace.evidence)
     cut, hidden, whole_rows = _left_out(rows)
     aside = f"{hidden}, and they were not compared" if hidden else ""
-    findings += cut + (odd := _drawn(rows))
+    odd = _drawn(rows)
     probes += ["fix_response_mask"] if cut else []
-    probes += [RAW] if odd else []
+    if odd and odd[0].status == "FAIL":
+        sampling.extend(odd)
+        probes.append(RAW)
+    elif sampling or odd:
+        sampling = sampling or odd
+        probes.append("complete_the_capture")
+    findings += cut + sampling
     if not spots:
         reason = "no response token is left to compare"
         doubts.append((Finding("UNKNOWN", "parity", reason=reason), "collect_more_responses"))
@@ -645,9 +740,7 @@ def _compare(
         return Result(tuple(findings), scope, "", "", probe, early, gate=gate)
 
     tail = math.log(2) if gate is None else gate.tail
-    groups = _slices(rows, spots)
-    metrics = {"all tokens": _stats(gaps, tail)}
-    metrics |= {name: _stats([gaps[n] for n in group], tail) for name, group in groups.items()}
+    groups, metrics = _measure(rows, spots, gaps, tail)
     whole = metrics["all tokens"]
     top = max(range(len(gaps)), key=lambda n: abs(gaps[n]))
     worst = place(rows[spots[top][0]].key, spots[top][1])
@@ -678,11 +771,11 @@ def _compare(
     astray, i = misplaced(rows, spots, gaps, not doubts)
     wrong = Finding("FAIL", "parity_alignment", place(rows[i].key), reason=astray)
     if gate is None or doubts:
-        # Missing evidence never excuses what no weights could produce.
-        mean, reason, cause = balance(gaps, ())
-        if mean > 1 and reason and not blank and _independent(trace.evidence):
-            findings.append(Finding("FAIL", "parity_mean", "", 1.0, mean, reason))
-            probes.insert(0, cause)
+        # A finite batch can have a high mean even when every token was sampled correctly.
+        if not blank and _independent(trace.evidence) and not trace.evidence.selected:
+            mean, reason, _ = balance(gaps, ())
+            if mean > 1 and reason:
+                findings.append(Finding("UNKNOWN", "parity_mean", "", 1.0, mean, reason))
         third = [x for x in _second_opinion(trace, pairs, gate) if x[0].status == "FAIL"]
         findings += [finding for finding, _ in third]
         probes[0:0] = [probe for f, probe in (*third, *unusable) if f.status == "FAIL"]
@@ -696,16 +789,19 @@ def _compare(
 
     verdict = _judge(rows, spots, gaps, groups, metrics, gate)
     local = any(f.check in ("parity_slice", "parity_stretch") for f in verdict.findings)
-    mean, reason, cause = balance(gaps, verdict.hits if local else ())
-    if reason:
-        reason = f"mean ratio of the sampled tokens: {reason}"
-        findings.append(Finding("FAIL", "parity_mean", "", 1.0, mean, reason))
-    # Too small to break a limit, too regular to be noise.
-    if not verdict.findings and (astray or reason):
-        findings += [wrong] if astray else []
-        probe, note = (*probes, ALIGN if astray else cause)[0], _joined(unread, aside)
+    reason = cause = ""
+    if not trace.evidence.selected:
+        mean, reason, cause = balance(gaps, verdict.hits if local else ())
+        if reason:
+            findings.append(Finding("UNKNOWN", "parity_mean", "", 1.0, mean, reason))
+    # A shift alone warrants investigation. Only independent violations can make it fail.
+    if not verdict.findings and astray:
+        findings.append(wrong)
+        probe, note = (*probes, ALIGN)[0], _joined(unread, aside)
         return Result(tuple(findings), scope, note, worst, probe, early, metrics, gate)
     if not verdict.findings:
+        if reason:
+            probes.append(cause)
         loss = rounded(rows, spots)
         lacking = [("parity_gate", too_few(rows, gate), "collect_more_responses")]
         if hidden and _compare(replace(trace, rows=whole_rows), gate).ok:
@@ -737,14 +833,29 @@ def _compare(
     past = [spots[n] for n in wide]
     probe, sided, extra = triage(rows, past, level, pairs)
     findings += [*verdict.findings, *extra]
+    # Triage only looks at failing A/C tokens. An R3 control must repeat everywhere.
     for name, (one, two) in pairs.items():
-        if shared := one.keys() & two.keys():
-            metrics[name] = _stats((two[spot] - one[spot] for spot in shared), tail)
+        if not (shared := sorted(one.keys() & two.keys())):
+            continue
+        delta = [two[spot] - one[spot] for spot in shared]
+        if name == "B/C" or extra:  # expected disagreement, or instability already established
+            metrics[name] = _stats(delta, tail)
+            continue
+        repeat = _repeat_rows(trace, one, two)
+        slices, stats = _measure(repeat, shared, delta, tail)
+        metrics[name] = stats["all tokens"]
+        if faults := _judge(repeat, shared, delta, slices, stats, gate).findings:
+            fault = faults[0]
+            why = f"{name} exceeds the limits on repeat scores, {fault.check} at "
+            why += f"{fault.position or 'all tokens'}: {fault.reason}"
+            kind = "parity_prefill" if name.startswith("A/") else "parity_repeat"
+            findings.append(Finding("UNKNOWN", kind, fault.position, reason=why))
     lead, direct = (astray, ALIGN) if astray else signature(rows, spots, hits)
     if cause == RAW and direct in (RAW, INVALID):
         # A filter bends the scores much like a temperature, and scores 0 where one token is left.
         lead, direct = "", RAW
-    shaped = probe == RECORD and RAW in (direct, cause)  # B is raw and A is not
+    # B locates the disagreement. A temperature fit is cheaper to check than model layers.
+    shaped = (probe == RECORD and RAW in (direct, cause)) or (probe == CROSS and direct == RAW)
     if shaped or direct == ALIGN or probe == NO_PREFILL:  # no further pass of the engine is needed
         probe = direct or cause or (RAW if trace.evidence.transform else probe)
     notes = [sided, lead]
@@ -775,11 +886,16 @@ def calibrate(
     environments = {run.evidence.environment for run in runs}
     if len(environments) != 1 or None in environments:
         raise ValueError("healthy runs need one recorded environment, the same for all")
+    if not math.isfinite(margin) or margin < 1:
+        raise ValueError("the calibration margin must be finite and at least one")
     wide = Gate(1e300, 0.999, ratio, min_tokens, min_prompts)
     results = [check(run, gate=wide) for run in runs]
     for result in results:
         if not result.ok:
             raise ValueError(f"cannot calibrate on this run:\n{result}")
+    ids = [run.evidence.run_id for run in runs if run.evidence.run_id]
+    if len(ids) != len(runs):
+        raise ValueError("every calibration run needs its own run_id")
     wholes = [result.metrics["all tokens"] for result in results]
     declared = ("bucket ", "prefix ")
     parts = [x for r in results for name, x in r.metrics.items() if name.startswith(declared)]
@@ -796,6 +912,7 @@ def calibrate(
         max_gap=max(2 * margin * max(stats.largest for stats in wholes), 2 * math.log(ratio)),
         environment=environments.pop(),
         source=f"{len(runs)} healthy runs, {tokens} tokens",
-        runs=tuple(sorted(filter(None, (run.evidence.run_id for run in runs)))),
+        runs=tuple(sorted(ids)),
+        captures=tuple(sorted(map(_capture, runs))),
         longest=max(run.longest for run in runs),
     )

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from rewardcheck.cli import main
+from rewardcheck.cli import EXIT, main
 
 HOME = Path(__file__).parents[1] / "examples" / "parity"
 LABELS = json.loads((HOME / "labels.json").read_text())
@@ -33,7 +33,7 @@ def test_every_case_has_a_label():
 @pytest.mark.parametrize("name", LABELS)
 def test_the_command_agrees_with_the_label(name, tmp_path, capsys):
     code, report = judge(tmp_path, name)
-    assert report["status"] == LABELS[name]["status"] and code == (report["status"] == "FAIL")
+    assert report["status"] == LABELS[name]["status"] and code == EXIT[report["status"]]
     assert report["next_probe"] == NEXT[name]
     if name in ("stale-prefix-cache", "swapped-experts"):
         side = {"engine": "agrees with the trainer", "trainer": "agrees with the engine's record"}

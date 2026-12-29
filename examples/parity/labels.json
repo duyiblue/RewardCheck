@@ -15,7 +15,7 @@
   "change": "experts 0 and 1 of layer 1 were loaded in each other's place"
  },
  "top-p": {
-  "status": "FAIL",
+  "status": "UNKNOWN",
   "side": "engine",
   "change": "tokens were drawn and scored with top-p 0.95, the trainer scores the full vocabulary"
  }

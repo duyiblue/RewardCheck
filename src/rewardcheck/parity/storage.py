@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, fields, replace
 from pathlib import Path
@@ -11,8 +13,7 @@ from typing import Any
 
 from ..gae import _is_num, _plain
 from ..report import Finding
-from .capture import Evidence, Row, Trace, _row, _trace, _unknown, place
-from .compare import job_differs
+from .capture import Evidence, Row, Trace, _row, _trace, _unknown, job_differs, place
 from .correction import fits, in_order
 from .triage import OTHER
 
@@ -92,16 +93,27 @@ def _manifest(
             "rollout": [*map(_number, row.rollout, row.mask)],
             "actor": [*map(_number, row.actor, row.mask)],
             **({"processed": [*map(_number, row.processed, row.mask)]} if row.processed else {}),
+            **({"token_groups": row.token_groups} if row.token_groups is not None else {}),
             **{n: [_number(x) if _is_num(x) else None for x in v[i]] for n, v in columns.items()},
         }
         for i, row in enumerate(trace.rows)
     ]
     names = {place(row.key): f"sample=s{i}" for i, row in enumerate(trace.rows)}
     problems = []
-    for finding in trace.problems:  # positions name samples too
-        head, _, tail = finding.position.partition(" ")
-        head = names.get(head, "sample=?" if head else "")
-        problems.append(asdict(replace(finding, position=f"{head} {tail}".strip())))
+    for finding in trace.problems:
+        # Sample names may contain whitespace, newlines and strings resembling coordinates.
+        position = finding.position
+        if position and position not in names:
+            head, _, tail = position.rpartition(" ")
+            where = names.get(head, "sample=?")
+            position = (
+                f"{where} {tail}"
+                if re.fullmatch(r"(prompt|response)_token=[0-9]+", tail)
+                else where
+            )
+        else:
+            position = names.get(position, "")
+        problems.append(asdict(replace(finding, position=position)))
     return {
         "format": FORMAT,
         "origin": trace.origin,
@@ -110,6 +122,32 @@ def _manifest(
         "problems": problems,
         "samples": samples,
     }
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _trace_id(case: Trace) -> str:
+    # Saving renames the samples. Compare the normalized manifest and the token sequences.
+    return _digest([_manifest(case, case.context, {}), [(r.context, r.tokens) for r in case.rows]])
+
+
+def _measurements(case: Trace, later: Mapping[str, Any]) -> tuple[str, str]:
+    """Normalize repeat samples by row number so save's anonymous IDs remain comparable."""
+    index = {row.key: i for i, row in enumerate(case.rows)}
+    repeats = {
+        name: sorted(
+            [
+                (index.get(str(k), -1), "" if str(k) in index else str(k), _plain(v))
+                for k, v in values.items()
+            ],
+            key=lambda item: item[:2],
+        )
+        for name, values in later.items()
+        if values is not None
+    }
+    return _trace_id(case), _digest(repeats)
 
 
 def read_manifest(path: str | Path) -> dict[str, Any]:
@@ -134,14 +172,35 @@ def load(path: str | Path) -> Trace:
     rows, problems = [], [Finding(**finding) for finding in data["problems"]]
     for i, sample in enumerate(data["samples"]):
         text = local[i] if local else {"context": None, "tokens": None}
-        held = [name for name in COLUMNS if name in sample]
-        scores = {name: [float(x) for x in sample[name]] for name in held}
+        scores: dict[str, Any] = {}
+        for name in ("rollout", "actor"):
+            if name not in sample or not isinstance(sample[name], list):
+                raise ValueError(f"sample {i} needs a list of {name} scores")
+            scores[name] = [_parsed(x) for x in sample[name]]
+        if "processed" in sample:
+            values = sample["processed"]
+            try:
+                scores["processed"] = (
+                    [_parsed(x) for x in values] if isinstance(values, list) else None
+                )
+            except ValueError:
+                scores["processed"] = None  # invalid optional data still leaves A and C usable
         row, found = _row(
             str(sample["key"]), scores, sample["mask"], text["tokens"], text["context"],
             sample["prompt"], sample["bucket"],
         )  # fmt: skip
         problems += found
-        rows += [replace(row, prefix=sample["prefix"])] if row else []
+        groups = sample.get("token_groups")
+        if groups is not None:
+            if (
+                not isinstance(groups, list)
+                or len(groups) != len(sample["mask"])
+                or any(type(x) is not int or not 0 <= x < len(data["samples"]) for x in groups)
+            ):
+                raise ValueError(f"sample {i} has invalid anonymous token groups")
+            groups = tuple(groups)
+        if row:
+            rows.append(replace(row, prefix=sample["prefix"], token_groups=groups))
     if len({row.key for row in rows}) != len(rows):
         problems.append(_unknown("sample IDs repeat, use one per response"))
     # Where the prompts are at hand their names follow from them, not from the file.
@@ -175,16 +234,33 @@ def share(run: str | Path, directory: str | Path) -> Path:
     if root.exists() and any(root.iterdir()):
         raise ValueError(f"{root.name} is not empty, so it may hold token IDs already")
     prompts, buckets = dict[str, str](), dict[str, str]()
+    # Swap detection skips equal tokens. Assign anonymous labels independently at each
+    # offset so equal tokens at different offsets cannot be linked through a vocabulary.
+    groups: dict[int, dict[int, int]] = {}
+
+    def anonymous(row: Row) -> tuple[int, ...] | None:
+        values = row.tokens if row.tokens is not None else row.token_groups
+        if values is None:
+            return None
+        labels = []
+        for t, token in enumerate(values):
+            column = groups.setdefault(t, {})
+            labels.append(column.setdefault(token, len(column)))
+        return tuple(labels)
+
     rows = tuple(
         replace(
             row,
+            token_groups=anonymous(row),
             prefix=row.prefix and prompts.setdefault(row.prefix, f"p{len(prompts)}"),
             bucket=row.bucket and buckets.setdefault(row.bucket, f"b{len(buckets)}"),
         )
         for row in case.rows
     )
     context = {name: value for name, value in case.context.items() if name in PUBLIC}
-    if differs := case.context.get("job_differs") or len(job_differs(case)):
+    recorded = case.context.get("job_differs")
+    differs = recorded if type(recorded) is int and recorded > 0 else len(job_differs(case))
+    if differs:
         context["job_differs"] = differs
     held = {str(sample["key"]): sample for sample in samples}
     extra = {
@@ -192,7 +268,17 @@ def share(run: str | Path, directory: str | Path) -> Path:
         for name in PER_TOKEN
         if any(name in sample for sample in samples)
     }
-    files = {"manifest": _manifest(replace(case, rows=rows), context, extra)}
+    # Problem text can contain arbitrary IDs (including older, partially redacted positions).
+    safe = tuple(
+        Finding(
+            f.status if f.status in ("UNKNOWN", "FAIL", "ERROR") else "UNKNOWN",
+            "parity_sampling" if f.check == "parity_sampling" else "parity_input",
+            f.position,
+            reason="see the private capture",
+        )
+        for f in case.problems
+    )
+    files = {"manifest": _manifest(replace(case, rows=rows, problems=safe), context, extra)}
     columns = [own[side] for own in files["manifest"]["samples"] for side in COLUMNS if side in own]
     at = {row.key: i for i, row in enumerate(rows)}
     for name, given in rescored(source if source.is_dir() else source.parent).items():
@@ -213,8 +299,12 @@ def share(run: str | Path, directory: str | Path) -> Path:
 def rescored(directory: str | Path) -> dict[str, Any]:
     """Scores measured afterwards and stored next to a case, by the names check takes them."""
     files = {name: Path(directory) / f"{name}.json" for name in LATER}
-    return {
+    result = {
         name: json.loads(file.read_text(encoding="utf-8"))
         for name, file in files.items()
         if file.exists()
     }
+    for name, values in result.items():
+        if not isinstance(values, dict):
+            raise TypeError(f"{name}.json must list repeat measurements by sample")
+    return result

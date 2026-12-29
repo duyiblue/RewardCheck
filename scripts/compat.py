@@ -75,10 +75,15 @@ AGENTS: list[Source] = [
         "AREAL_DIR",
     ),
 ]
-# The patch in patches/ applies to this commit, releases do not contain the script it extends.
+# Check the capture patch before and after upstream added multimodal prompts.
 VERL_MAIN: Source = (
     "https://github.com/verl-project/verl",
     "8cbf2fe24c5eaf359170a88ca4c6ef715411b9d3",
+    "VERL_DIR",
+)
+VERL_MULTIMODAL: Source = (
+    "https://github.com/verl-project/verl",
+    "5b337616684d54adbecea4186599725c6c9ce13b",
     "VERL_DIR",
 )
 SLIME: Source = (
@@ -186,6 +191,9 @@ LANES: dict[str, Lane] = {
     # language models and agents
     "verl": upstream("verl", "verl==0.10.0", TORCH),
     "verl_capture": upstream("verl_capture", TORCH, *RAY, *VERL, sources=(VERL_MAIN,)),
+    "verl_capture-5b33761": upstream(
+        "verl_capture", TORCH, *RAY, *VERL, sources=(VERL_MULTIMODAL,)
+    ),
     "slime": upstream("slime", TORCH, *RAY, "httpx==0.29.0", "omegaconf==2.4.0", sources=(SLIME,)),
     "nemo_rl": upstream("nemo_rl", TORCH, "numpy==2.4.6", sources=(NEMO_RL,)),
     "openrlhf": upstream("openrlhf", TORCH, "numpy==2.4.6", sources=tuple(OPENRLHF)),

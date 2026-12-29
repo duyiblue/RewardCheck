@@ -10,7 +10,7 @@ from typing import Any
 
 from ..report import Finding, Report
 
-ROUTER = re.compile("router|topk_ids|gate")
+ROUTER = re.compile("router|moe_gate|topk_ids|topk_indices")
 EXPERTS = re.compile("topk_ids|topk_indices")
 
 
@@ -51,7 +51,7 @@ def read_layers(
     names: str | Iterable[str] = (),
     layers: Iterable[int] = (),
 ) -> Report:
-    """Name the earliest compared tensor that differs, and what was never compared.
+    """Name the first failed comparison and the first change to discrete expert IDs.
 
     report is the JSON-lines file of sglang.srt.debug_utils.comparator. names and layers are the
     tensors that were meant to be dumped on both sides, every name on every layer. The comparator
@@ -106,19 +106,18 @@ def read_layers(
     if differing:
         differing.sort(key=lambda entry: entry[0])
         _, where, record = differing[0]
-        reason = f"earliest of {len(differing)} differing tensors among {count} compared"
+        reason = f"first of {len(differing)} failed comparisons among {count} tensors"
         findings.insert(0, Finding("FAIL", "layer_first", where, reason=reason + _size(record)))
-        note = "the error may start earlier, between compared tensors, and need not grow with depth"
+        note = "the cause may lie earlier, and differences need not grow with depth"
         routed = [there for _, there, other in differing if ROUTER.search(str(other["name"]))]
-        if routed and not ROUTER.search(str(record["name"])):
-            note += f". It is there before the experts differ at {routed[0]}, so routing can "
-            note += "amplify it but is not where it starts"
+        if routed and routed[0] != where:
+            note += f". The first routing tensor to fail the comparator is {routed[0]}"
     elif not count:
         findings.append(Finding("UNKNOWN", "layer_first", reason="no tensor was compared"))
     elif not findings:
-        findings.append(Finding("PASS", "layer_first", reason=f"{count} tensors agree"))
-    if flipped:  # a small relative error between expert 3 and expert 4 means nothing
-        choice = f"some positions use other experts from {min(flipped)[1]} on, the comparator "
-        choice += "reads expert IDs as numbers and can pass that"
-        note = f"{note}. {choice[0].upper()}{choice[1:]}" if note else choice
+        reason = f"{count} tensors passed the comparator"
+        findings.append(Finding("PASS", "layer_first", reason=reason))
+    if flipped:  # The comparator applies a numerical tolerance even to discrete IDs.
+        choice = f"Expert IDs first differ at {min(flipped)[1]}. Numerical tolerances can miss this"
+        note = f"{note}. {choice}" if note else choice
     return Report(tuple(findings), "tensors of one response, engine vs trainer", note)

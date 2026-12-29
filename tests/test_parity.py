@@ -179,7 +179,7 @@ def test_newer_weights_are_not_taken_for_a_misplaced_row():
     assert result.status == "UNKNOWN", result
     same = replace(EVIDENCE, actor_revision=None)  # a frozen pass cannot have learned from them
     result = parity.check(trace(a, learned, ids, prompts, evidence=same), gate=GATE)
-    assert result.status == "FAIL" and "not drawn from the scores" in str(result), result
+    assert result.status == "UNKNOWN" and "unusually high ratios" in str(result), result
 
 
 def test_limits_are_needed_and_only_apply_where_they_were_taken():
@@ -386,7 +386,7 @@ def test_a_filter_too_mild_for_any_limit_shows_in_the_mean_ratio():
         for row, mass in zip(c, kept, strict=True)
     ]
     result = check(cut, c, ids, prompts)
-    assert result.status == "FAIL" and names(result) == {"parity_mean"} and not result.first
+    assert result.status == "UNKNOWN" and names(result) == {"parity_mean"} and not result.first
     assert result.next_probe == "recapture_raw_scores_at_temperature_1"
     ratios = [
         math.exp(y - x)
@@ -396,13 +396,13 @@ def test_a_filter_too_mild_for_any_limit_shows_in_the_mean_ratio():
     mean = sum(ratios) / len(ratios)
     (found,) = [f for f in result.findings if f.check == "parity_mean"]
     assert found.expected == 1.0 and found.observed == pytest.approx(mean)
-    assert f"gives {1 - mean:.1%} to tokens the engine could not pick" in found.reason
+    assert "top-p" in found.reason and "selection" in found.reason
     wild = [list(row) for row in c]
     wild[2][5] = cut[2][5] - 3  # one odd token does not hide what all the others show
-    assert "tokens the engine could not pick" in str(check(cut, wild, ids, prompts))
+    assert "a low ratio" in str(check(cut, wild, ids, prompts))
     # The other way round the engine sampled freely and recorded something else.
     result = check([[x - 0.1 for x in row] for row in a], c, ids, prompts)
-    assert names(result) == {"parity_mean"} and "not drawn from the scores" in str(result)
+    assert names(result) == {"parity_mean"} and "unusually high ratios" in str(result)
     assert result.next_probe == "compare_score_definition_first_token_and_cache"
     # Other weights move single tokens far and leave the mean where it was.
     result = check(*mismatch(a, c), ids, prompts)
@@ -429,8 +429,9 @@ def test_a_filter_is_named_however_strong_it_is(keep):
             ours.append(math.log(p / sum(odds[:kept])))
             theirs.append(math.log(p) + rng.gauss(0, 0.005))
     result = check(a, c)
-    assert result.status == "FAIL" and result.next_probe == "recapture_raw_scores_at_temperature_1"
-    assert "tokens the engine could not pick, as with top-p" in str(result), result
+    assert result.status == ("UNKNOWN" if keep == 0.9 else "FAIL")
+    assert result.next_probe == "recapture_raw_scores_at_temperature_1"
+    assert "top-p" in str(result) and "selection" in str(result), result
     assert not result.note, result  # nor does a temperature explain it
     ids = [[7] * len(row) for row in a]  # the engine's prefill knows no filter
     raw = check(a, c, ids, prefill=b_of(c, ids))
@@ -456,9 +457,10 @@ def test_a_temperature_on_one_side_is_estimated(temperature):
     ids = [[7] * len(row) for row in a]
     raw = check(a, c, ids, prefill=b_of(c, ids))
     assert raw.next_probe == result.next_probe and "agrees with the trainer" in raw.note
-    # An engine that agrees with itself may hold other weights, so those come first.
+    # A and B can agree while only C used a temperature. Keep both clues.
     same = check(a, c, ids, prefill=b_of(a, ids))
-    assert same.next_probe == "check_weights_then_compare_layers_and_routing"
+    assert same.next_probe == result.next_probe
+    assert "temperature near" in same.note and "agrees with the engine" in same.note
 
 
 def test_scores_rounded_to_half_precision_are_named():
@@ -702,8 +704,9 @@ def test_a_side_that_does_not_repeat_itself_cannot_pass():
     result = check(a, c, ids, prompts, actor_again=drift)
     assert (result.status, result.next_probe) == ("UNKNOWN", "stabilize_trainer_then_repeat")
     moved = {key: [(x - 0.8, t) for x, t in row] for key, row in b.items()}
-    result = check(a, c, ids, prompts, prefill=b, prefill_again=moved)
-    assert (result.status, result.next_probe) == ("UNKNOWN", "stabilize_engine_then_repeat")
+    for first, second in ((b, moved), (moved, b)):
+        result = check(a, c, ids, prompts, prefill=first, prefill_again=second)
+        assert (result.status, result.next_probe) == ("UNKNOWN", "stabilize_engine_then_repeat")
     for unfit in ({"ghost": calm["0"]}, {"0": calm["0"][:-1]}, {"0": [None, *calm["0"][1:]]}):
         result = check(a, c, ids, prompts, actor_again=unfit)
         assert (result.status, result.next_probe) == ("UNKNOWN", "collect_frozen_recompute")
@@ -818,9 +821,16 @@ def test_a_token_drawn_with_other_odds_than_recorded_is_a_defect(tmp_path):
         ]
 
     plain = parity.check(trace(a, c, ids, prompts), gate=GATE)
-    assert plain.ok and judge(a) == plain
+    assert plain.ok and judge(a) == replace(plain, sampling="PASS")
+    assert plain.as_dict()["coverage"] == {
+        "scores": "PASS",
+        "sampling": "UNKNOWN",
+        "correction": "NOT_CHECKED",
+    }
+    assert "scores=PASS sampling=UNKNOWN correction=NOT_CHECKED" in str(plain)
     assert judge([[float(f"{x:.4g}") for x in row] for row in a]).ok  # rounded when it was stored
     cooled = judge([[x / 0.7 for x in row] for row in a])
+    assert cooled.coverage == dict(plain.coverage, sampling="FAIL")
     assert cooled.next_probe == "recapture_raw_scores_at_temperature_1", cooled
     (found,) = [f for f in cooled.findings if f.status == "FAIL"]
     first = next(t for t, x in enumerate(a[0]) if x / 0.7 - x < -0.005)
@@ -848,6 +858,8 @@ def test_a_token_drawn_with_other_odds_than_recorded_is_a_defect(tmp_path):
     mask = [[int(t % 9 != 4) for t in range(len(row))] for row in a]
     gone = [[x if t % 9 != 4 else None for t, x in enumerate(row)] for row in a]
     assert judge(gone, mask=mask).ok
+    single = [[int(i != 0 or t != 4) for t in range(len(row))] for i, row in enumerate(a)]
+    assert judge(a, mask=single).ok
     short = judge([a[0][:-1], *a[1:]])
     assert short.status == "FAIL" and "processed for" in str(short)
     assert "different sample counts" in str(judge(a[1:]))
@@ -855,7 +867,11 @@ def test_a_token_drawn_with_other_odds_than_recorded_is_a_defect(tmp_path):
 
 def test_limits_come_from_healthy_runs_of_one_environment(tmp_path):
     here = replace(EVIDENCE, environment="cpu bf16")
-    healthy = [trace(*scores(seed=s), evidence=here) for s in range(3)]
+
+    def sample(seed, noise=0.01):
+        return trace(*scores(seed=seed, noise=noise), evidence=replace(here, run_id=str(seed)))
+
+    healthy = [sample(s) for s in range(3)]
 
     def worst(runs, measure):  # short and long prefixes count as parts of a run
         scopes = [parity.check(run, gate=GATE).metrics.items() for run in runs]
@@ -867,13 +883,13 @@ def test_limits_come_from_healthy_runs_of_one_environment(tmp_path):
     assert gate.max_p99 == pytest.approx(1.5 * worst(healthy, "p99"))
     assert gate.max_tail_rate == pytest.approx(3 / least)  # no gap that large was seen
     assert gate.max_gap == pytest.approx(math.log(4)) and gate.environment == "cpu bf16"
-    assert (gate.min_tokens, gate.min_prompts, gate.runs) == (256, 8, ())
+    assert (gate.min_tokens, gate.min_prompts, gate.runs) == (256, 8, ("0", "1", "2"))
     assert gate.longest == max(row.prompt + len(row.mask) for run in healthy for row in run.rows)
-    assert all(parity.check(trace(*scores(seed=s), evidence=here), gate=gate).ok for s in range(9))
+    assert all(parity.check(sample(s), gate=gate).ok for s in range(3, 9))
     gate.save(tmp_path / "healthy.json")
     assert parity.Gate.load(tmp_path / "healthy.json") == gate
 
-    rough = [trace(*scores(seed=s, noise=0.1), evidence=here) for s in range(3)]
+    rough = [sample(s, 0.1) for s in range(3)]
     gate = parity.calibrate(rough, margin=2, min_prompts=3)
     assert gate.max_p99 == pytest.approx(2 * worst(rough, "p99")) and gate.min_prompts == 3
     assert gate.max_tail_rate == pytest.approx(2 * worst(rough, "tail_rate") + 3 / least)
@@ -890,12 +906,24 @@ def test_limits_do_not_judge_the_runs_they_come_from():
     def run(seed, **change):
         return trace(*scores(seed=seed), evidence=replace(EVIDENCE, environment="x", **change))
 
-    gate = parity.calibrate([run(0, run_id="b"), run(1, run_id="a"), run(2)])
+    for repeated in (
+        [run(0)] * 3,
+        [run(0, run_id="b"), run(1)],
+        [run(0, run_id="a"), run(1, run_id="a")],
+        [run(0, run_id="a"), run(0, run_id="b")],
+    ):
+        with pytest.raises(ValueError, match="run"):
+            parity.calibrate(repeated)
+    gate = parity.calibrate([run(0, run_id="b"), run(1, run_id="a")])
     assert gate.runs == ("a", "b")
     result = parity.check(run(0, run_id="b"), gate=gate)
     assert (result.status, result.next_probe) == ("UNKNOWN", "calibrate_on_healthy_runs")
     assert "taken from this very run" in str(result)
-    assert parity.check(run(0, run_id="c"), gate=gate).ok and parity.check(run(3), gate=gate).ok
+    renamed = run(0, run_id="c")
+    assert parity.check(replace(renamed, rows=renamed.rows[::-1]), gate=gate).status == "UNKNOWN"
+    assert parity.check(run(3), gate=gate).status == "UNKNOWN"
+    assert parity.check(run(3, run_id="b"), gate=gate).status == "UNKNOWN"
+    assert parity.check(run(3, run_id="c"), gate=gate).ok
 
 
 def test_limits_taken_at_short_lengths_are_said_to_be():
@@ -940,7 +968,7 @@ def test_every_response_names_its_first_and_its_largest_gap():
 
 
 def test_a_bucket_may_have_any_name():
-    """Limits taken from three runs have to accept those runs."""
+    """A bucket name does not change calibration or held-out measurements."""
 
     def run(seed, name):
         rng = random.Random(seed)
@@ -948,14 +976,14 @@ def test_a_bucket_may_have_any_name():
         for i in range(3):  # long prompts are noisier here
             c[i] = [min(0.0, x + rng.gauss(0, 0.1)) for x in a[i]]
         buckets = dict.fromkeys(range(3), name)
-        evidence = replace(EVIDENCE, environment="gpu")
+        evidence = replace(EVIDENCE, environment="gpu", run_id=str(seed))
         return trace(a, c, ids, prompts, buckets=buckets, evidence=evidence)
 
     for name in ("over 4k", "over 4k tokens", "all tokens"):
         runs = [run(seed, name) for seed in range(3)]
         gate = parity.calibrate(runs)
-        for case in runs:
-            result = parity.check(case, gate=gate)
+        for seed in range(3, 6):
+            result = parity.check(run(seed, name), gate=gate)
             assert result.ok and result.metrics[f"bucket {name}"].tokens > 300, result
 
 
@@ -1249,27 +1277,24 @@ def test_what_no_weights_can_produce_fails_without_a_revision():
     assert result.status == "UNKNOWN", result
 
 
-def test_a_mean_ratio_above_one_needs_no_revision():
+def test_an_unusual_mean_cannot_override_missing_evidence():
     """Tokens drawn at random, scored by an engine that recorded something else."""
     rng = random.Random(5)
     c = [[-rng.expovariate(1.0) for _ in range(200)] for _ in range(8)]
     a = [[x - 0.4 for x in row] for row in c]
-    for change, status in (({}, "FAIL"), ({"raw_t1_unfiltered": None}, "UNKNOWN")):
-        evidence = replace(EVIDENCE, rollout_revision=None, **change)
+    for raw in (True, None):
+        evidence = replace(EVIDENCE, rollout_revision=None, raw_t1_unfiltered=raw)
         result = parity.check(trace(a, c, evidence=evidence), gate=GATE)
-        assert result.status == status, result
-        assert ("parity_mean expected=1 " in str(result)) == (status == "FAIL")
-    evidence = replace(EVIDENCE, rollout_revision=None)
-    result = parity.check(trace(a, c, evidence=evidence), gate=GATE)
-    assert result.next_probe == "compare_score_definition_first_token_and_cache"
+        assert result.status == "UNKNOWN" and result.next_probe == "record_weight_revisions"
+        assert ("parity_mean expected=1 " in str(result)) == bool(raw)
 
 
-def test_a_token_the_engine_all_but_ruled_out_was_not_drawn_from_it():
+def test_an_extremely_rare_token_needs_confirmation():
     a, c, ids, prompts = scores(responses=128)
     assert check(a, c, ids, prompts).ok
     a[7][20] = -100.0  # one of 7,775 tokens, far inside every limit
     result = check(a, c, ids, prompts)
-    assert result.status == "FAIL" and names(result) == {"parity_mean"}, result
+    assert result.status == "UNKNOWN" and names(result) == {"parity_mean"}, result
     assert result.worst == "sample=7 response_token=20"
 
 
@@ -1333,3 +1358,89 @@ def test_scores_rounded_before_they_were_saved_are_named_after_a_pass():
     result = parity.check(trace(coarse, c, ids, prompts), gate=GATE)
     assert result.ok and "every score of the engine is a bfloat16 number" in result.note, result
     assert not parity.check(trace(a, c, ids, prompts), gate=GATE).note
+
+
+def test_one_copied_long_response_is_reported_without_probability_underflow():
+    rng = random.Random(1)
+    a = [[rng.uniform(-4, -1) for _ in range(128)] for _ in range(8)]
+    c = [[x + rng.gauss(0, 0.001) for x in row] for row in a]
+    assert check(a, c).ok
+    c[0] = a[0]
+    result = check(a, c)
+    assert result.status == "UNKNOWN" and "bit-identical" in str(result)
+
+
+def test_repeated_passes_do_not_inherit_sampling_scores():
+    a, c, ids, prompts = scores()
+    case = trace(a, c, ids, prompts, processed=a)
+    b = b_of(c, ids)
+    repeat = {r.key: r.actor for r in case.rows}
+    assert parity.check(case, gate=GATE, prefill=b, prefill_again=b, actor_again=repeat).ok
+    bad = replace(case.rows[0], processed=tuple(x - 0.1 for x in a[0]))
+    result = parity.check(replace(case, rows=(bad, *case.rows[1:])), gate=GATE, actor_again=repeat)
+    assert names(result) == {"parity_sampling"}
+
+
+@pytest.mark.parametrize("roundoff", [0.0, 0.001])
+def test_two_rejected_copies_of_one_token_are_not_padding(roundoff):
+    a, c, ids, prompts = scores()
+    prompts[1] = prompts[0]
+    ids[1][0] = ids[0][0]
+    a[0][0] = a[1][0] = -0.004
+    c[0][0], c[1][0] = -3.1, -3.1 + roundoff
+    kept = [[int(i >= 2 or t != 0) for t in range(len(row))] for i, row in enumerate(a)]
+    limits = replace(GATE, max_gap=math.log(4))
+    assert check(a, c, ids, prompts, gate=limits).status == "FAIL"
+    hidden = check(a, c, ids, prompts, gate=limits, mask=kept)
+    assert hidden.status == "UNKNOWN" and "pass the mask from before" in str(hidden)
+
+
+def test_rare_unseen_tail_can_shift_the_mean_of_two_legitimate_policies():
+    # A possible all-zero sample from two full-support Bernoulli policies. Its
+    # probability under the engine is (.993 * .994) ** 128, about 19 percent.
+    a = [[math.log(x) for x in (0.993, 0.994) * 16]] * 8
+    c = [[math.log(x) for x in (0.999, 0.9995) * 16]] * 8
+    case = trace(a, c, evidence=replace(EVIDENCE, rollout_revision=None, actor_revision=None))
+    result = parity.check(case)
+    assert "parity_mean" in names(result) and result.status == "UNKNOWN"
+    assert result.next_probe == "record_weight_revisions"
+
+
+def test_outcome_selected_responses_do_not_support_a_mean_ratio_test():
+    a, _, ids, prompts = scores()
+    c = [[x - 0.02 for x in row] for row in a]
+    assert check(a, c, ids, prompts).status == "UNKNOWN"
+    case = trace(a, c, ids, prompts, evidence=replace(EVIDENCE, selected=True))
+    result = parity.check(case, gate=GATE)
+    assert result.ok and "selected responses only" in result.note
+    assert "parity_mean" not in names(result)
+    # Selection does not waive any numerical bound or sampling mismatch.
+    c[0] = [x - 2 for x in a[0]]
+    selected = trace(a, c, ids, prompts, evidence=case.evidence)
+    assert parity.check(selected, gate=GATE).status == "FAIL"
+
+
+def test_a_partial_sampling_column_cannot_clear_a_whole_batch(tmp_path):
+    a, c, ids, prompts = scores()
+    full = trace(a, c, ids, prompts, processed=a)
+    partial = replace(full, rows=(replace(full.rows[0], processed=None), *full.rows[1:]))
+    parity.save(partial, tmp_path)
+    result = parity.check(parity.load(tmp_path), gate=GATE)
+    assert result.status == "UNKNOWN" and result.next_probe == "complete_the_capture"
+    assert result.coverage["scores"] == "PASS" and result.coverage["sampling"] == "UNKNOWN"
+    assert names(result) == {"parity_sampling"}
+    a[0][0], c[0][0] = -0.001, -0.001
+    broken = [[*row] for row in a]
+    broken[0][0] = 0.001  # a positive log probability inside the rounding allowance
+    result = parity.check(trace(a, c, ids, prompts, processed=broken), gate=GATE)
+    assert result.sampling == result.status == "FAIL"
+    assert "invalid processed score" in str(result)
+
+
+def test_mean_drift_does_not_hide_a_direct_prefill_contradiction():
+    a, _, ids, prompts = scores()
+    c = [[x - 0.02 for x in row] for row in a]
+    b = b_of([[x - 2 for x in row] for row in a], ids)
+    result = check(a, c, ids, prompts, prefill=b)
+    assert result.status == "FAIL" and names(result) == {"parity_mean", "parity_prefill"}
+    assert result.next_probe == "fix_prefill_scoring"

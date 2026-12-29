@@ -1,4 +1,4 @@
-"""patches/verl-capture.patch on verl's main branch, with its real batch, config and unpadding."""
+"""Apply patches/verl-capture.patch on pinned upstream code with real batches and unpadding."""
 
 import ast
 import importlib.util
@@ -201,9 +201,10 @@ def test_a_run_of_its_own_changes_no_option_that_scores(upstream, tmp_path, engi
     assert options("actor_rollout_ref.rollout.temperature=0.7") != options()
 
 
-def test_a_temperature_both_sides_divide_by_is_declared(upstream, tmp_path):
+def test_a_temperature_both_sides_divide_by_is_declared(upstream, tmp_path, monkeypatch):
     from omegaconf import open_dict
 
+    monkeypatch.delenv("SGLANG_RETURN_ORIGINAL_LOGPROB", raising=False)
     save, config, DataProto = upstream
     rollout = config.actor_rollout_ref.rollout
     with open_dict(config):
@@ -252,3 +253,146 @@ def test_the_nested_batch_of_the_transfer_queue_needs_no_padding(upstream):
     one, two = parity.check(jagged, gate=GATE), parity.check(padded, gate=GATE)
     assert one.ok and one.metrics == two.metrics
     assert jagged.evidence.routes and jagged.evidence.routes == padded.evidence.routes
+
+
+def test_patch_and_adapter_check_the_ids_the_actor_actually_reads(upstream, tmp_path):
+    save, config, DataProto = upstream
+    data = batch(DataProto)
+    tensors = data.batch
+    ids = [
+        tokens[kept.bool()].tolist()
+        for tokens, kept in zip(tensors["input_ids"], tensors["attention_mask"], strict=True)
+    ]
+    tensors["input_ids"][0, 10] += 1  # last part of the prompt
+    tensors["input_ids"][1, 15] += 1  # generated token
+    save(data, config, 0, str(tmp_path))
+    direct = parity.from_verl(data, engine_ids=ids)
+    for case in (direct, parity.load(tmp_path)):
+        assert case.evidence.inputs_matched is False
+        result = parity.check(case, gate=GATE)
+        assert (result.status, result.next_probe) == ("FAIL", "fix_first_input_divergence")
+    assert len(direct.problems) == 2
+
+
+def test_every_rollout_needs_both_weight_bounds(upstream, tmp_path):
+    save, config, DataProto = upstream
+    for name in ("min_global_steps", "max_global_steps"):
+        data = batch(DataProto)
+        del data.non_tensor_batch[name]
+        save(data, config, 0, str(tmp_path / name))
+        assert parity.load(tmp_path / name).evidence.rollout_revision is None
+    data = batch(DataProto)
+    for i, stamp in enumerate((None, 0.1, float("nan"), "default", -1, 1)):
+        data.non_tensor_batch["min_global_steps"][0] = stamp
+        save(data, config, 0, str(tmp_path / str(i)))
+        case = parity.load(tmp_path / str(i))
+        assert case.evidence.rollout_revision is None
+        assert parity.check(case, gate=GATE).status == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "engine,mode,temperature,expected",
+    [
+        ("vllm", "processed_logprobs", 0.7, "temperature=0.7"),
+        ("vllm", "raw_logprobs", 0.7, None),
+        ("vllm", "raw_logprobs", 1.0, "raw"),
+        ("vllm", "raw_logits", 1.0, None),
+        ("vllm", "processed_logprobs", 0.0, None),
+        ("sglang", "raw_logprobs", 0.7, None),
+    ],
+)
+def test_the_mode_must_match_the_temperature_the_actor_applied(
+    upstream, tmp_path, monkeypatch, engine, mode, temperature, expected
+):
+    from copy import deepcopy
+
+    save, original, DataProto = upstream
+    config = deepcopy(original)
+    rollout = config.actor_rollout_ref.rollout
+    rollout.name, rollout.temperature = engine, temperature
+    if engine == "sglang":
+        monkeypatch.setenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "1")
+    else:
+        rollout.logprobs_mode = mode
+    save(batch(DataProto), config, 0, str(tmp_path))
+    case = parity.load(tmp_path)
+    assert case.context["sampling"]["logprobs_mode"] == mode
+    assert case.evidence.raw_t1_unfiltered == (expected == "raw")
+    assert case.evidence.transform == (None if expected == "raw" else expected)
+    report = parity.check(case, gate=GATE)
+    if expected is None:
+        assert (report.status, report.next_probe) == (
+            "UNKNOWN",
+            "recapture_raw_scores_at_temperature_1",
+        )
+    else:
+        assert report.ok
+
+
+def test_refits_share_a_run_and_numerical_settings_change_the_environment(upstream, tmp_path):
+    from copy import deepcopy
+
+    from omegaconf import open_dict
+
+    save, original, DataProto = upstream
+
+    def capture(name, config, version=0):
+        save(batch(DataProto, version=version), config, version, str(tmp_path / name), run_id="job")
+        return parity.load(tmp_path / name)
+
+    first, second = capture("first", original), capture("second", original, 1)
+    assert first.evidence.run_id == second.evidence.run_id == "job"
+    assert first.evidence.environment == second.evidence.environment
+    assert first.evidence.rollout_revision != second.evidence.rollout_revision
+    environments = {first.evidence.environment}
+    for name, field, change in (
+        ("engine", "rollout", {"dtype": "float16"}),
+        ("trainer", "actor.megatron", {"dtype": "float16"}),
+        ("model", "model", {"path": "/private/another-model"}),
+        ("parallel", "rollout", {"tensor_model_parallel_size": 4}),
+    ):
+        config = deepcopy(original)
+        target = config.actor_rollout_ref
+        for key in field.split("."):
+            target = target[key]
+        with open_dict(target):
+            target.update(change)
+        changed = capture(name, config)
+        assert "/private/" not in changed.evidence.environment
+        assert changed.evidence.environment not in environments
+        environments.add(changed.evidence.environment)
+
+
+@pytest.mark.parametrize("kind", ["empty", "mixed_empty", "image", "image_and_wrong_ids"])
+def test_patch_and_adapter_distinguish_text_placeholders_from_media(upstream, tmp_path, kind):
+    import numpy as np
+    import torch
+
+    save, config, DataProto = upstream
+    data = batch(DataProto)
+    # AgentLoopWorker._compute_multi_modal_inputs returns {} without a processor.
+    media = np.array([{} for _ in range(len(data))], dtype=object)
+    if kind == "mixed_empty":
+        media[1] = None
+    if kind.startswith("image"):
+        media[2] = {"pixel_values": torch.ones(3, 2, 2)}
+    data.non_tensor_batch["multi_modal_inputs"] = media
+    engine = [
+        tokens[kept.bool()].tolist()
+        for tokens, kept in zip(data.batch["input_ids"], data.batch["attention_mask"], strict=True)
+    ]
+    if kind == "image_and_wrong_ids":
+        data.batch["input_ids"][2, 10] += 1
+    save(data, config, 0, str(tmp_path))
+    ev = parity.Evidence(actor_revision="0", source="frozen_recompute", raw_t1_unfiltered=True)
+    direct = parity.from_verl(data, engine_ids=engine, evidence=ev)
+    for case in (parity.load(tmp_path), direct):
+        report = parity.check(case, gate=GATE)
+        if kind == "image_and_wrong_ids":
+            assert case.evidence.inputs_matched is False
+            assert (report.status, report.next_probe) == ("FAIL", "fix_first_input_divergence")
+        elif kind == "image":
+            assert case.evidence.inputs_matched is None
+            assert (report.status, report.next_probe) == ("UNKNOWN", "compare_input_ids")
+        else:
+            assert case.evidence.inputs_matched and report.ok, report

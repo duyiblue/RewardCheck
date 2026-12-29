@@ -1,5 +1,6 @@
 """verl's own advantage estimators, debug metrics and rollout correction, called on CPU."""
 
+import math
 from dataclasses import replace
 
 import pytest
@@ -180,7 +181,7 @@ def test_logprob_capture_agrees_with_the_debug_metrics():
     [
         ({"rollout_is": "token", "rollout_is_threshold": 1.02}, {"cap": 1.02}),
         ({"rollout_is": "token", "rollout_is_threshold": "0.97_1.05"}, {"cap": (0.97, 1.05)}),
-        # verl bounds rollout / trainer here, so the kept trainer / rollout range is its inverse
+        # token_k1 bounds log(rollout / trainer) using the original thresholds.
         (
             {
                 "rollout_is": "token",
@@ -188,11 +189,11 @@ def test_logprob_capture_agrees_with_the_debug_metrics():
                 "rollout_rs": "token_k1",
                 "rollout_rs_threshold": "0.95_1.04",
             },
-            {"cap": 2.0, "keep": (1 / 1.04, 1 / 0.95)},
+            {"cap": 2.0, "inverse_keep": (0.95, 1.04)},
         ),
         (
             {"rollout_is": None, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.95_1.04"},
-            {"keep": (1 / 1.04, 1 / 0.95)},
+            {"inverse_keep": (0.95, 1.04)},
         ),
     ],
 )
@@ -240,3 +241,65 @@ def test_a_fault_that_the_rejection_hides_does_not_pass():
     after = parity.check(parity.from_verl(batch, evidence=EVIDENCE), gate=GATE)
     assert after.metrics["all tokens"].largest < 0.11
     assert after.status == "UNKNOWN" and "pass the mask from before it" in str(after), after
+
+
+@pytest.mark.parametrize(
+    "precision, upper", [("float32", 2.0), ("float64", 2.0), ("float32", 1.02)]
+)
+@pytest.mark.parametrize("rule", ["cap", "keep"])
+def test_rollout_correction_at_inclusive_thresholds(precision, upper, rule):
+    """IcePop compares exp(gap) to the bounds. token_k1 compares the log values."""
+    import torch
+    from verl import DataProto
+    from verl.trainer.config.algorithm import RolloutCorrectionConfig
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+
+    dtype = getattr(torch, precision)
+    z = torch.tensor(math.log(upper), dtype=dtype)
+    outside = torch.nextafter(z, torch.full_like(z, math.inf))
+    gaps = torch.stack([-outside, -z, z, outside, z - z])[None, :]
+    a, c = -gaps.clamp_min(0), gaps.clamp_max(0)
+    case = parity.from_arrays(rollout=a, actor=c)
+    tensors = {"old_log_probs": c, "rollout_log_probs": a, "response_mask": torch.ones_like(c)}
+    if rule == "cap":
+        config = RolloutCorrectionConfig(rollout_is="token", rollout_is_threshold=f"0.5_{upper}")
+    else:
+        config = RolloutCorrectionConfig(
+            rollout_is=None, rollout_rs="token_k1", rollout_rs_threshold=f"{1 / upper}_2"
+        )
+    batch, _ = compute_rollout_correction_and_add_to_batch(
+        DataProto.from_dict(tensors=tensors), config
+    )
+    weights, mask = batch.batch.get("rollout_is_weights", None), batch.batch["response_mask"]
+    selected = weights if rule == "cap" else mask
+    assert selected[0, 1] and selected[0, 2]  # on the two boundaries when upper is 2
+    if upper == 1.02:
+        # One float32 step above log(1.02) still rounds to 1.02 in the exp domain.
+        assert bool(selected[0, 3]) == (rule == "cap")
+        ratio_mask = (gaps.exp() >= 0.5) & (gaps.exp() <= upper)
+        direct = {"keep": (0.5, upper), "precision": precision}
+        assert parity.check_correction(case, mask=ratio_mask, **direct).ok
+        if rule == "keep":
+            assert parity.check_correction(case, mask=mask, **direct).status == "FAIL"
+    bounds = {"cap": (0.5, upper)} if rule == "cap" else {"inverse_keep": (1 / upper, 2.0)}
+    args = {"mask": mask, "weights": weights, "precision": precision, **bounds}
+    report = parity.check_correction(case, **args)
+    assert report.ok, report
+    selected[0, 2] = 0
+    changed = parity.check_correction(case, **args)
+    assert changed.status == "FAIL"
+    assert [f.position for f in changed.findings] == ["sample=0 response_token=2"]
+
+
+def test_token_k1_at_a_float64_threshold_that_changes_on_inversion():
+    import torch
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_rejection_mask
+
+    low, high = 0.95, 1.04
+    a = torch.tensor([[math.log(low), 0.0]], dtype=torch.float64)
+    c = torch.tensor([[0.0, -math.log(high)]], dtype=torch.float64)
+    mask, _ = compute_rollout_rejection_mask(c - a, torch.ones_like(c), "token_k1", f"{low}_{high}")
+    assert mask.tolist() == [[1.0, 1.0]]
+    case = parity.from_arrays(rollout=a, actor=c)
+    report = parity.check_correction(case, mask=mask, inverse_keep=(low, high), precision="float64")
+    assert report.ok, report

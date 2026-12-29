@@ -38,6 +38,8 @@ def chance(hits: int, total: int, rate: float) -> float:
     """Upper bound on the odds of at least hits when each token is one with probability rate."""
     if rate >= 1 or hits <= rate * total:
         return 1.0
+    if rate == 0:  # a full-row match probability can underflow for long responses
+        return 0.0
     ways = math.lgamma(total + 1) - math.lgamma(hits + 1) - math.lgamma(total - hits + 1)
     exact = math.exp(ways + hits * math.log(rate) + (total - hits) * math.log1p(-rate))
     # Every later term is smaller by at least this factor, so a geometric series bounds the tail.
@@ -116,7 +118,7 @@ def _shortened(pairs: Pairs) -> str:
 
 
 def _mean(gaps: Sequence[float]) -> tuple[float, bool]:
-    """Mean of exp(gap), and whether it is off one by more than chance and rounding explain."""
+    """Clipped mean of exp(gap) and a heuristic for shifts consistent across the batch."""
     excess = [math.exp(min(gap, 20.0)) - 1 for gap in gaps]
     off, spread = sum(excess), math.sqrt(sum(x * x for x in excess))
     return 1 + off / len(gaps), abs(off) > 6 * spread and abs(off) > 0.005 * len(gaps)
@@ -136,24 +138,22 @@ def _lucky(gaps: Sequence[float]) -> int:
 
 
 def balance(gaps: Sequence[float], local: Sequence[int]) -> tuple[float, str, str]:
-    """Mean of the ratios exp(C - A). If it cannot be one, also the reason and the next probe.
+    """Diagnostic only. The conditional mean equals trainer mass on the sampling support.
 
-    A token drawn from the engine's scores has an expected ratio of one whatever weights the
-    trainer holds: the sum of A * C / A over the vocabulary is the sum of C. That is true after
-    any prefix, so the tokens of one response add up like independent ones.
+    Selection, rounding and rare events can move a finite batch in either direction.
     """
     mean, odd = _mean(gaps)
     if (odd and mean > 1) or _lucky(gaps):
-        reason = "the tokens were not drawn from the scores the engine recorded, or the trainer "
-        return mean, reason + "scored them at other positions", RECORD
+        reason = "unusually high ratios; check selection, rounding, sampling and token alignment"
+        return mean, reason, RECORD
     # A defect in one place moves the mean too. A filter lowers it wherever a token had rivals.
     known = set(local)
     rest = [gap for n, gap in enumerate(gaps) if n not in known and gap > -3]
     wild = sum(abs(gap) >= 3 for gap in gaps)
     if not odd or not rest or wild > 0.01 * len(gaps) or not _mean(rest)[1]:
         return mean, "", ""
-    reason = f"the trainer gives {1 - mean:.1%} to tokens the engine could not pick, as with "
-    return mean, reason + "top-p, top-k, min-p or a banned token", RAW
+    reason = "a low ratio can reflect top-p, top-k, other filters, rounding or selection"
+    return mean, reason, RAW
 
 
 def _temperature(rows: Sequence[Row], spots: Sequence[Spot]) -> float:
@@ -313,6 +313,8 @@ def _theirs(mine: Row, other: Row, level: float, t: int) -> float | None:
         return None
     if mine.tokens is not None and other.tokens is not None:
         return None if mine.tokens[t] == other.tokens[t] else other.rollout[t]
+    if mine.token_groups is not None and other.token_groups is not None:
+        return None if mine.token_groups[t] == other.token_groups[t] else other.rollout[t]
     return None if abs(mine.actor[t] - other.actor[t]) <= 2 * level else other.rollout[t]
 
 
@@ -434,7 +436,12 @@ def again(
     wrong = [(finding, PREFILL) for finding in (*one, *two)]
     wrong += [(finding, "collect_frozen_recompute") for finding in three]
     any_b = b2 | b  # the second prefill may cover other responses than the first
-    return {"A/B": (a, any_b), "B/C": (any_b, c), "B/B": (b, b2), "C/C": (c, c2)}, wrong
+    pairs = {"A/B": (a, any_b), "B/C": (any_b, c), "B/B": (b, b2), "C/C": (c, c2)}
+    # The union can hide a local contradiction in either prefill.
+    for name, scores in (("A/B1", b), ("A/B2", b2)):
+        if scores and scores != any_b:
+            pairs[name] = (a, scores)
+    return pairs, wrong
 
 
 def triage(

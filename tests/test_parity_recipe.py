@@ -4,7 +4,7 @@ import math
 import random
 import shlex
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
@@ -205,15 +205,13 @@ def test_trials_that_differ_in_more_than_the_option_prove_nothing(name, edit, re
 def test_trials_must_score_the_same_responses():
     other = parity.evaluate_r3(**trio(replay=run("r2", "r3", seed=4)), gate=GATE)
     assert other.status == "UNKNOWN" and "other tokens" in str(other)
-    # Without the text the length of a prompt still tells two apart, a missing one tells nothing.
-    for change, status in ((1, "UNKNOWN"), (None, "PASS")):
+    # Even equal lengths and scores cannot stand in for the tokens that were scored.
+    for change in ({"tokens": None}, {"context": None}, {"tokens": None, "context": None}):
         shared = trio()
-        rows = [replace(row, tokens=None, context=None) for row in shared["replay"].rows]
-        rows[0] = replace(rows[0], prompt=change and rows[0].prompt + change)
-        shared["replay"] = replace(shared["replay"], rows=tuple(rows))
+        rows = tuple(replace(row, **change) for row in shared["replay"].rows)
+        shared["replay"] = replace(shared["replay"], rows=rows)
         report = parity.evaluate_r3(**shared, gate=GATE)
-        assert report.status == status, report
-        assert ("sample=0 has other tokens" in str(report)) == (status == "UNKNOWN")
+        assert report.status == "UNKNOWN" and "missing the prompt or response" in str(report)
     runs = trio()
     rows = runs["replay"].rows
     moved = (replace(rows[0], rollout=rows[0].actor), *rows[1:])
@@ -717,6 +715,174 @@ class Cluster:
         return answer
 
 
+@pytest.mark.parametrize("fault", ["input", "nan", "alignment", "masked", "copy", "source"])
+def test_a_broken_original_cannot_make_a_recipe_look_better(tmp_path, fault):
+    cluster = Cluster()
+    for bucket in ("short", "long"):
+        answer = cluster.answers[f"holdout_{bucket}_original"]
+        case = answer["trace"]
+        if fault == "input":
+            case = replace(case, evidence=replace(case.evidence, inputs_matched=False))
+        elif fault == "source":
+            case = replace(case, evidence=replace(case.evidence, source="bypass_copy"))
+        elif fault == "nan":
+            case = replace(
+                case,
+                rows=tuple(replace(row, actor=(math.nan, *row.actor[1:])) for row in case.rows),
+            )
+        elif fault == "alignment":
+            case = replace(
+                case,
+                rows=tuple(
+                    replace(row, actor=(row.rollout[0], *row.rollout[:-1])) for row in case.rows
+                ),
+            )
+        elif fault == "masked":
+            case = replace(
+                case, rows=tuple(replace(row, mask=(False, *row.mask[1:])) for row in case.rows)
+            )
+        else:
+            first, *rest = case.rows
+            case = replace(case, rows=(replace(first, actor=first.rollout), *rest))
+        result = parity.check(case, gate=GATE)
+        assert result.metrics and not result.ok
+        answer["trace"] = case
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+    assert "the original could not be judged" in str(decision)
+    assert not (decision.export(tmp_path) / "recipe.patch").exists()
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "r3_control",
+        "r3_replay",
+        "r3_rollback",
+        "holdout_long_recipe",
+        "holdout_short_original",
+        "after_update",
+    ],
+)
+@pytest.mark.parametrize("missing", ["tokens", "context"])
+def test_every_trial_capture_needs_both_parts_of_the_text(step, missing):
+    cluster = Cluster()
+    case = cluster.answers[step]["trace"]
+    first, *rest = case.rows
+    cluster.answers[step]["trace"] = replace(case, rows=(replace(first, **{missing: None}), *rest))
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+    assert "prompt or response token IDs" in str(decision)
+
+
+def test_an_explicit_zero_update_cannot_prove_a_training_step():
+    late = fresh("h5", "r3", 13, rollout_revision="18", actor_revision="18", updates=0)
+    decision = certify(after_update=late)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL")
+    assert "no optimizer step" in str(decision)
+
+
+def test_a_broken_prefill_is_not_saved_by_other_rows():
+    cluster = Cluster()
+    first = cluster.answers["prefill"]["prefill"]["0"]
+    first[0] = (math.nan, first[0][1])
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL")
+    assert cluster.asked == ["prefill"]
+
+
+def test_unusable_prefill_already_on_disk_also_rules_out_r3():
+    case = moe()
+    near_a = Cluster().answers["prefill"]["prefill"]
+    near_a["0"][0] = (math.nan, near_a["0"][0][1])
+    result = parity.check(case, gate=GATE, prefill=near_a)
+    assert not parity.plan(case, result, max_peak_gib=75).recipe
+
+
+@pytest.mark.parametrize("limits", [{"max_gap": 0.8}, {"max_tail_rate": 0.0}])
+def test_one_repeat_gap_can_rule_out_r3_before_the_trials(limits):
+    case = moe()
+    again = {r.key: list(r.actor) for r in case.rows}
+    again["0"][0] -= 1
+    result = parity.check(case, gate=replace(GATE, **limits), actor_again=again)
+    assert result.metrics["C/C"].p99 == 0
+    assert not parity.plan(case, result, max_peak_gib=75).recipe
+
+
+@pytest.mark.parametrize("defect", ["parity_p99", "parity_stretch"])
+def test_local_repeat_failures_already_on_file_rule_out_r3(defect):
+    case = moe()
+    if defect == "parity_p99":
+        # One outlier in a declared 64-token bucket, well under 1% of the whole batch.
+        rows = tuple(replace(r, bucket="one" if i == 0 else "two") for i, r in enumerate(case.rows))
+        case, shifted = replace(case, rows=rows), range(1)
+    else:
+        a, c, ids, prompts = scores(responses=16, tokens=160)
+        rows = trace(*mismatch(a, c, every=20), ids, prompts).rows
+        case, shifted = replace(case, rows=rows), range(4, 12)
+    again = {r.key: list(r.actor) for r in rows}
+    for t in shifted:
+        again["0"][t] -= 0.8
+    direct = replace(
+        case, rows=tuple(replace(r, rollout=r.actor, actor=tuple(again[r.key])) for r in rows)
+    )
+    assert parity.check(direct, gate=GATE).findings[0].check == defect
+    assert make(case).recipe
+    result = parity.check(case, gate=GATE, actor_again=again)
+    assert result.metrics["C/C"].p99 == 0
+    assert not parity.plan(case, result).recipe
+    assert any(defect in f.reason for f in result.findings if f.check == "parity_repeat")
+
+
+def test_a_partial_repeat_in_a_small_bucket_can_veto_the_control():
+    case = moe()
+    rows = tuple(
+        replace(r, bucket="one" if i in (1, 2) else "two") for i, r in enumerate(case.rows)
+    )
+    case = replace(case, rows=rows)
+    again = {r.key: list(r.actor) for r in rows if r.key != "2"}
+    assert len(again["1"]) < GATE.min_tokens
+    assert parity.plan(case, parity.check(case, gate=GATE, actor_again=again)).recipe
+    again["1"][0] -= 0.8
+    result = parity.check(case, gate=GATE, actor_again=again)
+    assert result.metrics["C/C"].p99 == 0
+    assert not parity.plan(case, result).recipe
+
+
+def test_a_fixed_trial_cannot_drop_the_cases_buckets():
+    case = moe()
+    rows = tuple(replace(r, bucket="one" if i == 0 else "two") for i, r in enumerate(case.rows))
+    todo = make(replace(case, rows=rows), max_peak_gib=75)
+    cluster = Cluster()
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert cluster.asked[-1] == "r3_control"
+    assert decision.label == "KEEP_ORIGINAL" and "bucket" in str(decision)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_both_prefills_must_agree_with_the_record_even_on_overlapping_samples(swap):
+    case = moe()
+
+    def shifted(delta):
+        return {
+            row.key: [
+                (a - delta if i < 4 and t == 0 else a, token)
+                for t, (a, token) in enumerate(zip(row.rollout, row.tokens, strict=True))
+            ]
+            for i, row in enumerate(case.rows)
+        }
+
+    first, second = shifted(0.4), shifted(0.8)
+    if swap:
+        first, second = second, first
+    result = parity.check(case, gate=GATE, prefill=first, prefill_again=second)
+    assert result.metrics["B/B"].largest == pytest.approx(0.4)
+    assert not parity.plan(case, result).recipe
+    healthy = replace(case, rows=tuple(replace(row, actor=row.rollout) for row in case.rows))
+    result = parity.check(healthy, gate=GATE, prefill=first, prefill_again=second)
+    assert (result.status, result.next_probe) == ("FAIL", "fix_prefill_scoring")
+
+
 def test_a_plan_is_verified_and_exported(tmp_path):
     todo = make(moe(), max_peak_gib=75)
     decision = parity.verify(todo, runner=Cluster(), budget_gpu_minutes=60)
@@ -984,6 +1150,9 @@ def test_a_case_that_can_never_be_certified_is_not_put_to_trial():
     assert "does not say in which environment it ran" in note
     (note,) = why(without_prompts(moe()))
     assert "does not hold its prompts" in note
+    case = moe()
+    (note,) = why(replace(case, rows=tuple(replace(r, tokens=None) for r in case.rows)))
+    assert "does not hold its response token IDs" in note
 
 
 def test_new_prompts_may_need_other_data():
@@ -1084,10 +1253,108 @@ def test_steps_that_measured_too_little_are_named(tmp_path):
     late = [*layers, record("router_logits", 2, False)]
     cluster = Cluster(layer_diff={"layers": late, "expected": {"names": "attn"}})
     decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
-    assert "layer_diff: " in decision.note and "amplify" in decision.note, decision.note
+    assert (
+        "layer_diff: " in decision.note and "to fail the comparator is layer=2" in decision.note
+    ), decision.note
     missed = {"layers": layers, "expected": {"names": ["attn"], "layers": [0, 1]}}
     decision = parity.verify(todo, runner=Cluster(layer_diff=missed), budget_gpu_minutes=60)
     assert "layer=1 attn" in decision.trials[1]["layers"]
+
+
+@pytest.mark.parametrize(
+    "step", ["r3_control", "r3_rollback", "holdout_short_original", "holdout_long_original"]
+)
+@pytest.mark.parametrize("defect", ["parity_value", "parity_slice"])
+def test_a_broken_repeat_cannot_certify_an_original_even_with_the_same_probe(
+    step, defect, tmp_path
+):
+    cluster = Cluster()
+    answer = cluster.answers[step]
+    case = answer["trace"]
+    if defect == "parity_value":
+        answer["actor_again"] = {r.key: [2.0] * len(r.mask) for r in case.rows}
+    else:
+        # Only four of ~480 scores move much, all at the start of a response.
+        answer["actor_again"] = {
+            row.key: [c - (0.8 if i < 4 and t == 0 else 0.0001) for t, c in enumerate(row.actor)]
+            for i, row in enumerate(case.rows)
+        }
+        whole = parity.check(case, gate=GATE, actor_again=answer["actor_again"]).metrics["C/C"]
+        assert whole.p99 < GATE.max_p99 and whole.tail_rate < GATE.max_tail_rate
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label, decision.recipe) == ("UNKNOWN", "KEEP_ORIGINAL", ())
+    assert cluster.asked[-1] == step
+    trial = next(t for t in decision.trials if t["step"] == step)
+    assert trial["next_probe"] == parity.check(case, gate=GATE).next_probe
+    assert any(f["check"] == defect or defect in f["reason"] for f in trial["findings"])
+    for name in ("recipe.patch", "replay.json"):
+        (tmp_path / name).write_text("old")
+    assert {f.name for f in decision.export(tmp_path).iterdir()} == {"report.json", "trials.jsonl"}
+
+
+def test_repeats_need_matching_samples_tokens_and_scores():
+    cluster = Cluster()
+    answer = cluster.answers["r3_control"]
+    row = answer["trace"].rows[0]
+    wrong = list(zip(row.rollout, row.tokens, strict=True))
+    wrong[0] = (row.rollout[0], row.tokens[0] + 1)
+    todo = make(moe(), max_peak_gib=75)
+    for column, malformed in (
+        ("prefill", {row.key: wrong}),
+        ("prefill_again", {row.key: wrong}),
+        ("actor_again", {row.key: (math.nan, *row.actor[1:])}),
+        ("actor_again", {row.key: row.actor[:-1]}),
+        ("actor_again", {"unknown": row.actor}),
+        ("actor_again", {}),
+        ("actor_again", None),
+    ):
+        cluster.answers["r3_control"] = {**answer, column: malformed}
+        decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+        assert cluster.asked[-1] == "r3_control" and decision.label == "KEEP_ORIGINAL", decision
+
+
+def test_a_stable_repeat_preserves_a_real_failure_with_replay():
+    replay = run("r2", "r3", 1.0)
+    cluster = Cluster(
+        r3_replay={"trace": replay, "actor_again": {r.key: r.actor for r in replay.rows}}
+    )
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert decision.status == "FAIL" and "replaying does not bring" in str(decision)
+
+
+@pytest.mark.parametrize("column", ["prefill", "prefill_again"])
+def test_a_prefill_cannot_be_ignored_on_a_transformed_trial(column):
+    cluster = Cluster()
+    answer = cluster.answers["holdout_short_recipe"]
+    case = answer["trace"]
+    changed = replace(case.evidence, raw_t1_unfiltered=False, transform="temperature=0.8")
+    answer["trace"] = replace(case, evidence=changed)
+    answer[column] = {r.key: list(zip(r.rollout, r.tokens, strict=True)) for r in case.rows}
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert "prefill cannot be compared" in str(decision) and decision.label == "KEEP_ORIGINAL"
+
+
+@pytest.mark.parametrize("column", ["prefill", "prefill_again", "actor_again"])
+def test_controls_must_also_repeat_where_the_primary_scores_agreed(column):
+    cluster = Cluster()
+    answer = cluster.answers["r3_rollback"]
+    rows = answer["trace"].rows
+    if column == "prefill_again":
+        answer["prefill"] = {r.key: list(zip(r.rollout, r.tokens, strict=True)) for r in rows}
+    for noise, label in ((0.0001, "COMPATIBLE_ON_PROBES"), (1.0, "KEEP_ORIGINAL")):
+        answer[column] = {}
+        for row in rows[:2]:
+            pairs = zip(row.rollout, row.actor, row.tokens, strict=True)
+            for a, c, token in pairs:
+                shift = noise if abs(a - c) < 0.1 else 0
+                score = c - shift if column == "actor_again" else (a - shift, token)
+                answer[column].setdefault(row.key, []).append(score)
+        decision = parity.verify(
+            make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60
+        )
+        assert decision.label == label, decision
+    pair = {"prefill": "A/B", "prefill_again": "B/B", "actor_again": "C/C"}[column]
+    assert f"{pair} exceeds the limits" in str(decision)
 
 
 def test_scores_measured_for_a_trial_have_to_agree_with_it():
@@ -1384,12 +1651,27 @@ def test_the_earliest_differing_tensor_is_named(tmp_path):
     late = [*good, record("mlp", 1, False), record("router_logits", 2, False)]
     report = parity.read_layers(report_file(tmp_path, late))
     assert report.status == "FAIL" and report.findings[0].position == "layer=1 mlp"
-    assert "routing can amplify it" in report.note.replace("so routing can", "routing can")
+    assert "first routing tensor to fail the comparator is layer=2 router_logits" in report.note
     first = parity.read_layers([*good, record("router_logits", 1, False)])
-    assert "amplify" not in first.note
+    assert "first routing tensor" not in first.note
     # A replicated rank that disagrees or a logged error is a failure even if the diff passed.
     for extra in ({"errors": [{"kind": "error"}]}, {"replicated_checks": [{"passed": False}]}):
         assert parity.read_layers([record("attn", 0, True, **extra)]).status == "FAIL"
+
+
+def test_route_ids_are_reported_independently_of_numerical_tolerances():
+    ids = {"diff": {"max_abs_diff": 1, "passed": True}}
+    report = parity.read_layers(
+        [
+            record("moe_topk_indices", 3, True, **ids),
+            record("moe_topk_indices", 0, True, **ids),
+            record("attn", 1, False),
+            record("gate_proj", 2, False),  # a feedforward gate does not select experts
+        ]
+    )
+    assert report.findings[0].position == "layer=1 attn"
+    assert "Expert IDs first differ at layer=0 moe_topk_indices" in report.note
+    assert "routing tensor" not in report.note
 
 
 def test_tensors_that_were_not_compared_are_listed():
@@ -1466,7 +1748,7 @@ def test_the_earliest_tensor_is_the_lowest_layer_of_any_rank():
 
     def first(*broken):
         report = parity.read_layers(ranks(*broken))
-        assert f"earliest of {len(broken)} differing tensors among 10 compared" in str(report)
+        assert f"first of {len(broken)} failed comparisons among 10 tensors" in str(report)
         return report.findings[0].position
 
     assert first(("mlp", 2, 0), ("logits", None, 0), ("mlp", 1, 1)) == "layer=1 mlp"
@@ -1518,15 +1800,107 @@ def test_a_ratio_on_the_edge_of_a_range_is_inside():
     assert parity.check_correction(case, mask=[[1, 0, 0]], keep=inner).ok
     wrong = parity.check_correction(case, mask=ones, keep=inner)
     assert [(f.expected, f.observed) for f in wrong.findings] == [(0.0, 1.0)] * 2
-    # Four digits have to agree, relative to weights above one.
+    # Four digits have to agree relative to every nonzero weight.
     for off, status in ((0.9e-4, "PASS"), (1.2e-4, "FAIL")):
-        near = [[1.0 + off, high * (1 + off), low - off]]
+        near = [[1.0 + off, high * (1 + off), low * (1 - off)]]
         report = parity.check_correction(case, weights=near, cap=10)
         assert {f.status for f in report.findings} == {status}, report
         assert status == "PASS" or len(report.findings) == 3
     # verl bounds the log ratio at 20 before it takes the exponential.
     far = trace([[-900.0, -1.0]], [[-1.0, -900.0]])
     assert parity.check_correction(far, weights=[[math.exp(20), math.exp(-20)]], cap=1e12).ok
+
+
+def test_keep_bounds_the_rounded_ratio_while_token_k1_bounds_the_log_ratio():
+    gap = math.nextafter(math.log(2), math.inf)
+    assert math.exp(gap) == 2.0
+    case = trace([[-gap, 0.0]], [[0.0, 0.0]])
+    for option, kept in (("keep", 1), ("inverse_keep", 0)):
+        rule = {option: (0.5, 2.0), "precision": "float64"}
+        assert parity.check_correction(case, mask=[[kept, 1]], **rule).ok
+        wrong = parity.check_correction(case, mask=[[1 - kept, 1]], **rule)
+        assert wrong.status == "FAIL"
+        assert wrong.findings[0].position == "sample=0 response_token=0"
+
+
+@pytest.mark.parametrize("rule", ["weights", "mask"])
+def test_a_rounded_log_ratio_needs_the_precision_only_at_an_ambiguous_boundary(rule):
+    z = 0.6931471824645996  # log(2), stored in float32
+    case = trace([[-2 * z, -z, -z]], [[-z, -2 * z, -z]])
+    args = {"weights": [[2.0, 0.5, 1.0]], "cap": (0.5, 2.0)}
+    if rule == "mask":
+        args = {"mask": [[1, 1, 1]], "keep": (0.5, 2.0)}
+    assert parity.check_correction(case, precision="float32", **args).ok
+    assert parity.check_correction(case, precision="float64", **args).status == "FAIL"
+    ambiguous = parity.check_correction(case, **args)
+    assert ambiguous.status == "UNKNOWN" and "precision" in str(ambiguous)
+    assert [f.position for f in ambiguous.findings] == [
+        "sample=0 response_token=0",
+        "sample=0 response_token=1",
+    ]
+    args[rule][0][2] = 0  # an unambiguous fault in the same batch must still fail
+    report = parity.check_correction(case, **args)
+    assert report.status == "FAIL"
+    assert [f.position for f in report.findings if f.status == "FAIL"] == [
+        "sample=0 response_token=2"
+    ]
+    with pytest.raises(ValueError, match="precision"):
+        parity.check_correction(case, precision="float16", **args)
+
+
+@pytest.mark.parametrize("rule", ["keep", "inverse_keep", "cap"])
+def test_a_single_precision_must_explain_every_response(rule):
+    z = 0.6931471824645996  # exp(z) rounds to 2 in float32, but exceeds 2 in float64
+    case = trace([[-z], [-z], [-1]], [[0], [0], [-1]])
+    key, inside = ("weights", 2) if rule == "cap" else ("mask", 1)
+    for a, b in ((0, inside), (inside, 0), (inside, inside), (0, 0)):
+        kwargs = {key: [[a], [b], [1]], rule: (0.5, 2)}
+        report = parity.check_correction(case, **kwargs)
+        if a != b:
+            assert report.status == "FAIL"
+            assert report.findings[0].check == "correction_precision"
+            assert "sample=0" in str(report) and "sample=1" in str(report)
+        else:
+            assert report.status == "UNKNOWN"
+            dtype = "float32" if a else "float64"
+            assert parity.check_correction(case, precision=dtype, **kwargs).ok
+
+
+def test_a_mask_and_weight_cannot_require_different_precisions_at_one_token():
+    z = 0.6931471824645996
+    case = trace([[-z]], [[0]])
+    args = {"mask": [[1]], "keep": (0.5, 2), "cap": (0.5, 2)}
+    assert parity.check_correction(case, weights=[[2]], **args).status == "UNKNOWN"
+    report = parity.check_correction(case, weights=[[0]], **args)
+    assert report.status == "FAIL" and report.findings[0].check == "correction_precision"
+    assert "correction_mask" in str(report) and "correction_weight" in str(report)
+
+
+def test_an_unrepresentable_cap_excludes_float32_even_without_a_declared_precision():
+    case = trace([[-1]], [[-1]])
+    assert parity.check_correction(case, weights=[[1e-100]], cap=1e-100).status == "UNKNOWN"
+    assert parity.check_correction(case, weights=[[0]], cap=1e-100).status == "FAIL"
+
+
+@pytest.mark.parametrize("cap", [1e-100, 1e100, (1e-100, 2), (0.5, 1e100)])
+def test_a_cap_must_stay_positive_and_finite_in_the_chosen_precision(cap):
+    case = trace([[-1]], [[-1]])
+    with pytest.raises(ValueError, match="positive and finite"):
+        parity.check_correction(case, weights=[[0]], cap=cap, precision="float32")
+
+
+def test_an_inverse_ratio_preserves_the_exact_log_bound_for_token_k1():
+    low, high = 0.95, 1.04
+    # 1 / (1 / 0.95) rounds to 0.9500000000000001. Use the original boundary.
+    case = trace([[math.log(low), 0]], [[0, -math.log(high)]])
+    rule = {"inverse_keep": (low, high), "precision": "float64"}
+    assert parity.check_correction(case, mask=[[1, 1]], **rule).ok
+    assert parity.check_correction(case, mask=[[0, 1]], **rule).status == "FAIL"
+    assert parity.check_correction(case, **rule).status == "UNKNOWN"
+    with pytest.raises(ValueError, match="either keep or inverse_keep"):
+        parity.check_correction(case, keep=(0.5, 2), mask=[[1, 1]], **rule)
+    with pytest.raises(ValueError, match="finite positive"):
+        parity.check_correction(case, mask=[[1, 1]], inverse_keep=(0, 2))
 
 
 def test_the_count_of_a_correction_leaves_out_what_was_masked_before():
@@ -1592,6 +1966,47 @@ def test_corrections_outside_the_declared_rule_are_not_judged():
             status(**rule)
 
 
+@pytest.mark.parametrize("flag", [math.nan, math.inf, -1, 0.5, 2, "0", None])
+def test_corrected_masks_require_finite_binary_values_even_on_padding(flag):
+    case = trace([[-1, -1, 0]], [[-1, -1, 0]], mask=[[1, 1, 0]])
+    for t in (0, 2):
+        mask = [[True, 1.0, False]]
+        assert parity.check_correction(case, mask=mask, keep=(0.5, 2)).ok
+        mask[0][t] = flag
+        report = parity.check_correction(case, mask=mask, keep=(0.5, 2))
+        assert not report.ok and report.findings[0].check == "correction_mask"
+        assert report.findings[0].position == f"sample=0 response_token={t}"
+
+
+@pytest.mark.parametrize("bound", [0, -1, math.inf, math.nan, True, 10**400])
+def test_correction_bounds_are_positive_and_finite(bound):
+    case = trace([[-1]], [[-1]])
+    for rule in ({"cap": bound}, {"cap": (bound, 2)}, {"keep": (0.5, bound)}):
+        with pytest.raises(ValueError, match="finite positive"):
+            parity.check_correction(case, weights=[[-1]], mask=[[1]], **rule)
+
+
+def test_correction_checks_the_weight_domain_and_exact_zero_before_tolerance():
+    case = trace([[-1, -1]], [[-20, -1]])
+    for bad in (-1e-8, 0, math.nan, math.inf, 10**400):
+        report = parity.check_correction(case, weights=[[bad, 1]], cap=2)
+        assert report.status == "FAIL"
+        assert report.findings[0].position == "sample=0 response_token=0"
+        json.dumps(asdict(report), allow_nan=False)
+    assert parity.check_correction(case, weights=[[math.exp(-19), 1]], cap=2).ok
+    assert parity.check_correction(case, weights=[[0, 1]], cap=(0.5, 2)).ok
+    assert parity.check_correction(case, weights=[[1e-8, 1]], cap=(0.5, 2)).status == "FAIL"
+
+
+def test_scalar_or_ambiguous_correction_rows_cannot_pass():
+    case = trace([[-1]], [[-1]])
+    for invalid in (1, {0: [2], "0": [1]}):
+        assert parity.check_correction(case, weights=invalid, cap=2).status == "UNKNOWN"
+        assert parity.check_correction(case, mask=invalid, keep=(0.5, 2)).status == "UNKNOWN"
+        report = parity.check_correction(case, weights=[[1]], cap=2, mask=invalid)
+        assert report.status == "UNKNOWN"
+
+
 def test_what_the_loss_reads_in_another_order_is_matched_by_sample_id():
     case = trace([[-1.0] * 2] * 3, [[-1.0, 0.0], [-1.0, -1.0], [-3.0, -1.0]], keys=["x", "y", 7])
     weights = {7: [math.exp(-2), 1], "x": [1, 2], "y": [1, 1]}
@@ -1645,12 +2060,117 @@ def test_a_report_sglang_wrote_for_two_swapped_experts(tmp_path):
     assert report.status == "FAIL" and report.findings[0].position == "layer=1 mlp_output", report
     assert [finding.status for finding in report.findings] == ["FAIL"], report
     records = [json.loads(line) for line in path.read_text().splitlines()]
-    assert "before the experts differ at layer=2 moe_router_logits" in report.note
+    assert "first routing tensor to fail the comparator is layer=2 moe_router_logits" in report.note
     # Rounding alone already flips a few experts in layer 0, and the comparator passes them.
-    assert ". Some positions use other experts from layer=0 moe_topk_ids on" in report.note
+    assert "Expert IDs first differ at layer=0 moe_topk_ids" in report.note
+    assert "is not where it starts" not in report.note
     healthy = [record for record in records if "layer_id=0" in json.dumps(record)]
     report = parity.read_layers(healthy)
-    assert report.ok and "other experts from layer=0" in report.note, report
+    assert report.ok and "Expert IDs first differ at layer=0" in report.note, report
+    assert "passed the comparator" in str(report)
     report = parity.read_layers(records, names=names, layers=range(5))
     never = [f.position for f in report.findings if f.check == "layer_missing"]
     assert len(never) == 5 and never[0] == "layer=4 attn_output"
+
+
+@pytest.mark.parametrize(
+    "change", ["evidence", "token", "score", "prefill", "prefill_again", "actor_again"]
+)
+def test_same_steps_cannot_hide_changes_to_measured_inputs(tmp_path, change):
+    todo = make(moe())
+    home, file = tmp_path / "step17", tmp_path / "plan.json"
+    manifest = parity.save(todo.case, home)
+    todo.save(file, manifest)
+    original = parity.Plan.load(file)
+    if change in ("evidence", "score"):
+        data = json.loads(manifest.read_text())
+        if change == "evidence":
+            data["evidence"].update(
+                rollout_revision="999", actor_revision="999", environment="8xA100 fp16"
+            )
+        else:
+            data["samples"][0]["actor"][1] -= 0.01
+        manifest.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="saved case differs"):
+            todo.save(tmp_path / "other.json", home)
+    elif change == "token":
+        path = home / "tokens.json"
+        tokens = json.loads(path.read_text())
+        tokens[0]["tokens"][0] += 1
+        path.write_text(json.dumps(tokens))
+    else:
+        # The optional measurement leaves the same worklist in place.
+        (home / f"{change}.json").write_text("null")
+    assert make(parity.load(home)).steps == original.steps
+    with pytest.raises(ValueError, match="changed since the plan was made"):
+        parity.Plan.load(file)
+
+
+def test_saving_a_python_plan_cannot_silently_drop_the_pre_update_run(tmp_path):
+    before, case = run("r4", "base"), moe()
+    todo = parity.plan(case, parity.check(case, gate=GATE, before=before))
+    parity.save(case, tmp_path / "case")
+    parity.save(before, tmp_path / "before")
+    plan = tmp_path / "plan.json"
+    with pytest.raises(ValueError, match="pass before="):
+        todo.save(plan, tmp_path / "case")
+    todo.save(plan, tmp_path / "case", before=tmp_path / "before")
+    assert parity.Plan.load(plan).result.next_probe == "resync_same_revision_and_rescore"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["finite_dummy", "advantage_debug", "correction_weight", "finite", "token_broadcast"],
+)
+def test_loss_receipts_cannot_pass_on_a_prefix_or_an_error_only_check(name):
+    cluster = Cluster()
+    cluster.answers["after_update"]["loss_inputs"] = {
+        "findings": [{"status": "PASS", "check": name}]
+    }
+    verdict = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (verdict.status, verdict.label) == ("UNKNOWN", "KEEP_ORIGINAL")
+    assert "not shown: the loss inputs" in str(verdict)
+
+
+@pytest.mark.parametrize("name", ["advantage", "group_baseline", "gae_local", "correction"])
+def test_loss_receipts_require_a_known_numerical_check(name):
+    assert certify(loss_inputs=Report((Finding("PASS", name),))).ok
+    assert certify(loss_inputs=Report((Finding("FAIL", name),))).status == "FAIL"
+
+
+def test_inconsistent_precision_is_a_failed_loss_check():
+    report = Report((Finding("FAIL", "correction_precision"),))
+    assert certify(loss_inputs=report).status == "FAIL"
+
+
+@pytest.mark.parametrize("precision", [None, "float32", "float64"])
+def test_tiny_importance_weights_still_need_relative_accuracy(precision):
+    for a, c, cap, expected in [(-1, -1, 1e-5, 1e-5), (-0.5, -22, 2, math.exp(-20))]:
+        case = trace([[a]], [[c]])
+        assert parity.check_correction(case, weights=[[expected]], cap=cap, precision=precision).ok
+        bad = parity.check_correction(case, weights=[[1e-4]], cap=cap, precision=precision)
+        assert bad.status == "FAIL" and bad.findings[0].check == "correction_weight"
+
+
+def test_repeat_evidence_reaches_the_final_r3_verdict_without_bare_rechecks(monkeypatch):
+    from rewardcheck.parity import trials
+
+    cluster = Cluster()
+    measured = set()
+    for answer in cluster.answers.values():
+        if "trace" in answer:
+            case = answer["trace"]
+            answer["actor_again"] = {r.key: r.actor for r in case.rows}
+            measured.add(case.evidence.run_id)
+    seen = Counter()
+
+    def observe(case, **kwargs):
+        if case.evidence.run_id in measured:
+            seen[case.evidence.run_id] += 1
+            assert kwargs.get("actor_again")
+        return parity.check(case, **kwargs)
+
+    monkeypatch.setattr(trials, "check", observe)
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert decision.label == "COMPATIBLE_ON_PROBES", decision
+    assert seen == Counter(measured)

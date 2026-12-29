@@ -7,7 +7,7 @@ import json
 import math
 import shlex
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import median
@@ -18,7 +18,7 @@ from ..report import Finding, Report, debugging
 from .capture import OWN, START, Row, Trace, by_name, effective, layers_of, place, setting
 from .compare import Gate, Result, check, untested
 from .layers import read_layers
-from .recipe import Plan, Runner, Step, apply, check_limits
+from .recipe import Plan, Runner, Step, apply, check_limits, control_problem
 from .storage import LATER, load, rescored
 from .triage import CHANCE, CROSS, NO_PREFILL
 
@@ -26,8 +26,16 @@ CERTIFIED, UNCHANGED = "COMPATIBLE_ON_PROBES", "KEEP_ORIGINAL"
 PRODUCTS = ("report.json", "trials.jsonl", "recipe.patch", "replay.json")
 TRIO = ("control", "replay", "rollback")
 STORED = ("--load-debug-rollout-data", "--debug-train-only")  # slime starts no engine then
-# The checks of this package that judge what a loss is computed from, by the start of their name.
-LOSS = ("advantage", "group_baseline", "gae_local", "correction", "token_broadcast", "finite")
+# Only actual numerical checks can establish a pass. Error-only checks can still disprove it.
+LOSS = ("advantage", "group_baseline", "gae_local", "correction")
+LOSS_ERRORS = (
+    "correction_input",
+    "correction_precision",
+    "correction_mask",
+    "correction_weight",
+    "token_broadcast",
+    "finite",
+)
 
 
 def _unlike(ours: Trace, theirs: Trace, *free: str) -> list[str]:
@@ -36,10 +44,14 @@ def _unlike(ours: Trace, theirs: Trace, *free: str) -> list[str]:
         return ["the runs hold different samples"]
     found = []
     for one, two in zip(ours.rows, theirs.rows, strict=True):
-        text = ((one.tokens, two.tokens), (one.context, two.context), (one.prompt, two.prompt))
-        if one.mask != two.mask or any(x != y for x, y in text if None not in (x, y)):
+        if None in (one.tokens, two.tokens, one.context, two.context):
+            found.append(f"{place(one.key)} is missing the prompt or response token IDs")
+            continue
+        if (one.mask, one.tokens, one.context) != (two.mask, two.tokens, two.context):
             found.append(f"{place(one.key)} has other tokens or another mask")
             continue
+        if (one.prompt, one.bucket) != (two.prompt, two.bucket):
+            found.append(f"{place(one.key)} has another prompt length or bucket")
         scores = zip(one.rollout, two.rollout, one.mask, strict=True)
         if any(kept and x != y for x, y, kept in scores):
             found.append(f"{place(one.key)} has other engine scores")
@@ -54,6 +66,12 @@ def evaluate_r3(control: Trace, replay: Trace, rollback: Trace, *, gate: Gate) -
     The three runs score the same responses with the same weights and the same recorded experts.
     A pass makes the option a candidate on this batch, not a certified change.
     """
+    return _effect(control, replay, rollback, gate, lambda run: check(run, gate=gate))
+
+
+def _effect(
+    control: Trace, replay: Trace, rollback: Trace, gate: Gate, assess: Callable[[Trace], Result]
+) -> Report:
     runs = dict(zip(TRIO, (control, replay, rollback), strict=True))
     scope = f"R3 on {len(control.rows)} fixed responses: control, replay, rollback"
     findings: list[Finding] = []
@@ -75,12 +93,12 @@ def evaluate_r3(control: Trace, replay: Trace, rollback: Trace, *, gate: Gate) -
             unknown(f"control and {name}: {why}")
     if findings:
         return Report(tuple(findings), scope)
-    results = {name: check(run, gate=gate) for name, run in runs.items()}
+    results = {name: assess(run) for name, run in runs.items()}
     for name, result in results.items():
         if result.status == "UNKNOWN" or not result.metrics:
             unknown(f"the {name} could not be judged: {result.findings[0].reason}")
-        elif result.status == "FAIL" and name != "replay" and result.next_probe != NO_PREFILL:
-            unknown(f"the {name} fails for a reason of its own, see to {result.next_probe} first")
+        elif name != "replay" and (why := control_problem(runs[name], result, gate)):
+            unknown(f"the {name} fails for a reason of its own, {why}")
     if not findings and results["control"].ok:
         unknown("the control is within the limits, so there is no failure for replaying to remove")
     if findings:
@@ -271,8 +289,20 @@ def verify_r3(
     buckets: Sequence[str] = ("short", "long"),
 ) -> Decision:
     """Certify the option only when it also holds on new prompts, after an update and in cost."""
+    return _certify(
+        control, replay, rollback, gate=gate, validation=validation, buckets=buckets,
+        min_throughput=min_throughput, max_peak_gib=max_peak_gib,
+        assess=lambda run: check(run, gate=gate),
+    )  # fmt: skip
+
+
+def _certify(
+    control: Trace, replay: Trace, rollback: Trace, *, gate: Gate, validation: Validation,
+    min_throughput: float, max_peak_gib: float | None, buckets: Sequence[str],
+    assess: Callable[[Trace], Result],
+) -> Decision:  # fmt: skip
     check_limits(buckets, min_throughput, max_peak_gib)
-    findings = list(evaluate_r3(control, replay, rollback, gate=gate).findings)
+    findings = list(_effect(control, replay, rollback, gate, assess).findings)
     home, recipe = control.evidence, replay.evidence.recipe_id
     ran = {run.evidence.run_id for run in (control, replay, rollback)}
     asked = {row.context for row in control.rows}
@@ -284,6 +314,8 @@ def verify_r3(
     def judge(name: str, run: Trace, *, changed: bool, updated: bool = False) -> Result:
         """Judge a fresh capture, and make sure it is one and ran as it should."""
         evidence = run.evidence
+        if any(row.tokens is None or row.context is None for row in run.rows):
+            say("UNKNOWN", name, "missing prompt or response token IDs")
         if evidence.recipe_id is None or (evidence.recipe_id == recipe) != changed:
             say("UNKNOWN", name, f"recipe_id {evidence.recipe_id!r} is not the one to test here")
         if evidence.run_id is None or evidence.run_id in ran:
@@ -294,10 +326,16 @@ def verify_r3(
             say("UNKNOWN", name, "holds experts of other layers than the case")
         if evidence.environment != home.environment:
             say("UNKNOWN", name, f"ran in another environment: {evidence.environment}")
+        if (
+            updated
+            and evidence.updates is not None
+            and not (type(evidence.updates) is int and evidence.updates > 0)
+        ):
+            say("UNKNOWN", name, "the capture records no optimizer step before it")
         if (evidence.rollout_revision != home.rollout_revision) != updated:
             when = "from before the update" if updated else f"{evidence.rollout_revision}"
             say("UNKNOWN", name, f"captured with the weights {when}")
-        for promise in ("raw_t1_unfiltered", "transform", "bitwise"):
+        for promise in ("raw_t1_unfiltered", "transform", "bitwise", "selected"):
             if (now := getattr(evidence, promise)) != (then := getattr(home, promise)):
                 say("UNKNOWN", name, f"declares {promise}={now}, the case {promise}={then}")
         if count := _reused(run, known):
@@ -309,7 +347,7 @@ def verify_r3(
         ran.add(evidence.run_id)
         known.update(_answers(run))
         routes.add(evidence.routes)
-        return check(run, gate=gate)
+        return assess(run)
 
     tested = [b for b in buckets if validation.holdout.get(b) and validation.holdout[b][0].rows]
     for bucket in buckets:
@@ -326,8 +364,8 @@ def verify_r3(
         elif ours != theirs:
             say("UNKNOWN", name, "the two configurations did not answer the same prompts as often")
         asked |= ours.keys() | theirs.keys()
-        if was.status == "UNKNOWN" or not was.metrics:
-            say("UNKNOWN", name, f"the original could not be judged: {was.findings[0].reason}")
+        if problem := control_problem(pair[0], was, gate):
+            say("UNKNOWN", name, f"the original could not be judged: {problem}")
         elif not now.ok:
             say(now.status, name, f"outside the limits with the recipe: {now.findings[0]}")
         else:
@@ -354,7 +392,9 @@ def verify_r3(
         late = judge("after_update", validation.after_update, changed=True, updated=True)
         say(late.status, "after_update", late.findings[0].reason)
     loss = validation.loss_inputs
-    if loss and not any(finding.check.startswith(LOSS) for finding in loss.findings):
+    if loss and not any(
+        f.check in LOSS or (f.status != "PASS" and f.check in LOSS_ERRORS) for f in loss.findings
+    ):
         loss = None  # it checked something else
     for shown, claim in (
         (validation.update_finite, "the update is finite"),
@@ -485,12 +525,16 @@ def _repeated(case: Trace, control: Trace, beyond: Sequence[tuple[str, int]]) ->
     return sum(now[k][t] * math.copysign(1, was[k][t]) > abs(was[k][t]) / 2 for k, t in beyond)
 
 
-def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any]) -> str:
+def _examine(
+    todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any], checked: dict[int, Result]
+) -> str:
     """Note what came back, and stop the plan where that is no evidence for its step.
 
     Returns what the step leaves open although the plan can go on.
     """
-    later = {name: got.get(name) for name in LATER}
+    later = {name: got[name] for name in LATER if name in got}
+    if any(not isinstance(scores, Mapping) for scores in later.values()):
+        raise _Stop("later scores must be listed by sample")
     if step.name == "prefill":
         given = got.get("prefill") or {}
         if left := [key for key in step.samples if not given.get(key)]:
@@ -499,7 +543,9 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
         entry |= _shown(result)
         if result.next_probe != CROSS:
             raise _Stop(f"the scores ask for {result.next_probe} first", "FAIL")
-        once = [name for name in LATER[1:] if not later[name]]
+        if problem := control_problem(todo.case, result, todo.gate):
+            raise _Stop(f"the prefill does not establish a comparison: {problem}")
+        once = [name for name in LATER[1:] if not later.get(name)]
         return f"noise was not measured, {' and '.join(once)} did not come back" if once else ""
     if step.name == "layer_diff":
         wanted = got.get("expected") or {}
@@ -517,8 +563,8 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
     trace = got.get("trace")
     if not isinstance(trace, Trace):
         raise _Stop("no capture came back")
-    alone = check(trace, gate=todo.gate)
-    entry |= {"run_id": trace.evidence.run_id, **_shown(alone)}
+    result = check(trace, gate=todo.gate, **later)
+    entry |= {"run_id": trace.evidence.run_id, **_shown(result)}
     saved, fixed = trace.context.get("options"), step.name.startswith("r3_")
     for listed in (saved, got.get("options", saved)):  # the receipt may list them as well
         entry["options_after"] = _ran(step, listed, "capture")
@@ -539,15 +585,20 @@ def _examine(todo: Plan, step: Step, got: dict[str, Any], entry: dict[str, Any])
         if 2 * again <= len(beyond):
             reason = f"{again} of the {len(beyond)} failing tokens of the case fail again, so "
             raise _Stop(f"{reason}recording changes the failure or it comes and goes")
-    if any(value is not None for value in later.values()):
-        second = check(trace, gate=todo.gate, **later)
-        if second.next_probe not in (alone.next_probe, *(() if alone.ok else (CROSS,))):
-            raise _Stop(f"the scores measured later ask for {second.next_probe} first")
+    # A numerical failure can be an eligible control. Bad repeat evidence cannot.
+    if later:
+        if trace.evidence.transform and ("prefill" in later or "prefill_again" in later):
+            raise _Stop("prefill cannot be compared with transformed scores")
+        if problem := control_problem(trace, result, todo.gate):
+            if result.next_probe not in (NO_PREFILL, CROSS):
+                raise _Stop(f"the scores measured later ask for {result.next_probe} first")
+            raise _Stop(f"the scores measured later cannot be compared: {problem}")
     # Compared above, so these names need not be recorded. Those that are have to fit as well.
     names = {todo.options: "original", apply(todo.options, todo.recipe): "r3"}
     recipe = evidence.recipe_id or names.get(step.options, "record")
     evidence = replace(evidence, recipe_id=recipe, fixed_case=evidence.fixed_case or "the case")
     got["trace"] = replace(trace, evidence=evidence)
+    checked[id(got["trace"])] = result
     return ""
 
 
@@ -569,6 +620,13 @@ def verify(
         return Decision((Finding(todo.result.status, "plan", reason=reason),), scope, plan=todo)
     findings, trials, remarks = list[Finding](), list[dict[str, Any]](), list[str]()
     done, left, stop = dict[str, dict[str, Any]](), budget_gpu_minutes, ""
+    # Keep the exact checks (including repeats) for the traces held in done. The run IDs
+    # come from the runner and are not known to be unique until certification finishes.
+    checked: dict[int, Result] = {}
+
+    def observed(run: Trace) -> Result:
+        return checked[id(run)]
+
     shown = tuple[Finding, ...]()  # that replaying removes the failure of the case
     starts = list[list[tuple[str, str]]]()  # what the runs were started from
     if not budget_gpu_minutes > 0:
@@ -586,7 +644,7 @@ def verify(
             entry |= {"state": "done", "gpu_minutes": got["gpu_minutes"]}
             entry["receipt"] = _receipt(got)
             left -= got["gpu_minutes"]
-            if remark := _examine(todo, step, got, entry):
+            if remark := _examine(todo, step, got, entry, checked):
                 entry["open"] = remark
                 remarks.append(f"{step.name}: {remark}")
             if step.name not in ("prefill", "layer_diff"):
@@ -595,7 +653,7 @@ def verify(
                 if starts[-1] != starts[0]:
                     raise _Stop("started from another checkpoint than the runs before it")
             if step.name == "r3_rollback":
-                effect = evaluate_r3(*_trio(done), gate=todo.gate)
+                effect = _effect(*_trio(done), todo.gate, observed)
                 entry["r3"] = str(effect)
                 if not effect.ok:
                     reason = "replaying the experts is not supported by this batch"
@@ -636,8 +694,8 @@ def verify(
         equal_work=cost.get("equal_work"),
         peak_gib=cost.get("peak_gib"),
     )
-    decision = verify_r3(
-        *_trio(done), gate=todo.gate, validation=validation, buckets=todo.buckets,
+    decision = _certify(
+        *_trio(done), gate=todo.gate, validation=validation, buckets=todo.buckets, assess=observed,
         min_throughput=todo.min_throughput, max_peak_gib=todo.max_peak_gib,
     )  # fmt: skip
     note = "; ".join(filter(None, (decision.note, *remarks, untested(todo.result.job_differs))))

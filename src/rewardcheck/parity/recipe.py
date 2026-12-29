@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -12,11 +13,11 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .capture import Trace, alike, by_name, effective, layers_of, setting
-from .compare import Gate, Result, check, too_few
-from .storage import load, rescored
-from .triage import CROSS, NO_PREFILL
+from .compare import Gate, Result, _left_out, check, too_few
+from .storage import LATER, _digest, _measurements, _trace_id, load, rescored
+from .triage import CROSS, NO_PREFILL, copied
 
-FORMAT = "rewardcheck.plan/1"
+FORMAT = "rewardcheck.plan/2"
 KINDS = ("prefill", "layer_diff", "r3")
 ROUTES = "actor_rollout_ref.rollout.enable_rollout_routing_replay=True"
 MODE = "actor_rollout_ref.actor.{}.router_replay.mode={}"
@@ -142,9 +143,26 @@ class Plan:
         listed: dict[str, Any] = json.loads(json.dumps(data | {"steps": steps}))
         return listed
 
-    def save(self, path: str | Path, case: str | Path) -> None:
-        """Write the worklist. case is the directory the measured case was saved to."""
-        data = {"format": FORMAT, "case": str(case), "gate": asdict(self.gate), **self._worklist()}
+    def save(self, path: str | Path, case: str | Path, *, before: str | Path | None = None) -> None:
+        """Write the worklist and bind the saved case and optional pre-update capture to it."""
+
+        def saved(source: str | Path) -> tuple[str, str]:
+            home = Path(source)
+            return _measurements(load(home), rescored(home if home.is_dir() else home.parent))
+
+        if saved(case) != self.result._inputs:
+            raise ValueError("the saved case differs from the measurements used by check")
+        if before is None and self.result._before is not None:
+            raise ValueError("pass before= with the pre-update capture used by check")
+        if before is not None and saved(before) != self.result._before:
+            raise ValueError("the pre-update measurements differ from those used by check")
+        data: dict[str, Any] = {
+            "format": FORMAT,
+            "case": os.path.relpath(case, Path(path).parent),
+            "gate": asdict(self.gate),
+            **self._worklist(),
+        }
+        data["inputs"] = bind_inputs(Path(case), before, data["gate"])
         data["seal"] = _seal(data)
         Path(path).write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
@@ -156,9 +174,10 @@ class Plan:
             raise ValueError(f"{Path(path).name} is not a {FORMAT} file")
         if data.get("seal") != _seal(data):
             raise ValueError("this file was edited, limits are fixed before the trials: plan again")
-        home, gate = Path(data["case"]), Gate(**data["gate"])
+        home, gate = Path(path).parent / data["case"], Gate(**data["gate"])
         case = load(home)
-        result = check(case, gate=gate, **rescored(home if home.is_dir() else home.parent))
+        before = bound_before(home, data, "plan")
+        result = check_saved(case, home, gate, before)
         todo = plan(case, result, **{name: data[name] for name in _ASKED})
         if any(data.get(name) != value for name, value in todo._worklist().items()):
             raise ValueError("the case or this file changed since the plan was made, plan again")
@@ -168,10 +187,70 @@ class Plan:
 _ASKED = ("allow", "buckets", "min_throughput", "max_peak_gib")  # what a plan was asked to hold
 
 
+def check_saved(case: Trace, path: Path, gate: Gate | None, before: Path | None) -> Result:
+    """Check and plan use the same measurements on both sides of an update."""
+    later = rescored(path if path.is_dir() else path.parent)
+    if before is None:
+        return check(case, gate=gate, **later)
+    prior = rescored(before if before.is_dir() else before.parent)
+    return check(case, gate=gate, before=load(before), before_later=prior, **later)
+
+
+def _files(case: Path) -> dict[str, str]:
+    """Bind only input files. Rewriting a report or adding trials does not change a case."""
+    manifest = case / "manifest.json" if case.is_dir() else case
+    paths = {"manifest": manifest}
+    paths.update({name: manifest.parent / f"{name}.json" for name in ("tokens", *LATER)})
+    return {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in paths.items() if p.exists()}
+
+
+def bind_inputs(case: Path, before: str | Path | None, gate: Any) -> dict[str, Any]:
+    """Record the pre-update location relative to this case and pin all measured inputs."""
+    home = case if case.is_dir() else case.parent
+    earlier = os.path.relpath(before, home) if before is not None else None
+    inputs = [_files(case), _files(Path(before)) if before is not None else None, gate]
+    return {"before": earlier, "sha256": _digest(inputs)}
+
+
+def bound_before(case: Path, data: Mapping[str, Any], source: str) -> Path | None:
+    """Reject stale reports and plans even when the same worklist would be generated."""
+    saved = data.get("inputs") or {}
+    home = case if case.is_dir() else case.parent
+    before = home / saved["before"] if saved.get("before") is not None else None
+    if saved != bind_inputs(case, before, data["gate"]):
+        raise ValueError(
+            f"inputs are unbound or changed since the {source} was made, run check and plan again"
+        )
+    return before
+
+
 def _seal(data: Mapping[str, Any]) -> str:
     """Tells an edited plan from the one that was written. The case may move to another place."""
     kept = {name: value for name, value in data.items() if name not in ("seal", "case")}
-    return hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest()[:16]
+    return _digest(kept)
+
+
+# A control can fail the numerical limits. A broken measurement cannot be a baseline.
+_NUMERICAL = {f"parity_{k}" for k in ("gap", "p99", "tail", "slice", "stretch", "token")}
+
+
+def control_problem(run: Trace, result: Result, gate: Gate) -> str:
+    """Why an apparent improvement over the control could be a measurement error."""
+    if not result.metrics or result.status not in ("PASS", "FAIL"):
+        return result.findings[0].reason or result.findings[0].check
+    if result.ok:
+        return ""
+    if result.next_probe not in (NO_PREFILL, CROSS):
+        return f"see to {result.next_probe} first"
+    for finding in result.findings:
+        if finding.status != "FAIL" or finding.check not in _NUMERICAL:
+            return finding.reason or finding.check
+    # A numerical failure alone needs fewer checks than a comparison of two runs.
+    if missing := too_few(run.rows, gate):
+        return missing
+    if not run.evidence.bitwise and (why := copied(run.rows)):
+        return why
+    return _left_out(run.rows)[1]
 
 
 def _objections(case: Trace, result: Result, todo: Plan, replay: Sequence[str]) -> list[str]:
@@ -195,13 +274,18 @@ def _objections(case: Trace, result: Result, todo: Plan, replay: Sequence[str]) 
         reason = f"the record holds experts in {filled} of {layers} layers. If the other {empty} "
         found.append(f"{reason}have none, save the case with dense_layers={empty}")
     # What the runs need for a pass and can only get from the case.
-    found += filter(None, [too_few(case.rows, todo.gate)])
     if case.evidence.environment is None:
         found.append("the capture does not say in which environment it ran")
     if any(row.context is None for row in case.rows):
         found.append("the capture does not hold its prompts, so no others can be shown to be new")
+    if any(row.tokens is None for row in case.rows):
+        found.append(
+            "the capture does not hold its response token IDs, so replay cannot be checked"
+        )
     if result.next_probe not in (CROSS, NO_PREFILL):
         found.append(f"the scores ask for {result.next_probe} first")
+    elif problem := control_problem(case, result, todo.gate):
+        found.append(problem)
     return found
 
 
@@ -220,6 +304,8 @@ def plan(
         raise ValueError(f"unknown steps: {', '.join(sorted(unknown))}")
     if result.gate is None:
         raise ValueError("a plan needs the limits the case was judged with")
+    if _trace_id(case) != result._inputs[0]:
+        raise ValueError("the case differs from the one used by check")
     check_limits(buckets, min_throughput, max_peak_gib)
     todo = Plan(
         case, result, result.gate, allow=allowed,

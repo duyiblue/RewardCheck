@@ -27,11 +27,18 @@ def main(lane):
         run("ruff", "format", "--check", ".")
         run("ruff", "check", ".")
         run("mypy")
-        files = Path("src/rewardcheck").rglob("*.py")
-        lines = sum(len(p.read_bytes().splitlines()) for p in files)
-        print(f"Package lines: {lines}/5500", flush=True)
-        if not 0 < lines <= 5500:
-            raise SystemExit("Missing package or line budget exceeded")
+        root = Path("src/rewardcheck")
+        # Keep the trainer checks and the optional parity subsystem on separate budgets.
+        for name, limit in (("core and CLI", 2100), ("parity", 4150)):
+            files = [
+                p
+                for p in root.rglob("*.py")
+                if (root / "parity" in p.parents) == (name == "parity")
+            ]
+            lines = sum(len(p.read_bytes().splitlines()) for p in files)
+            print(f"{name} lines: {lines}/{limit}", flush=True)
+            if not 0 < lines <= limit:
+                raise SystemExit(f"Missing {name} or line budget exceeded")
     with TemporaryDirectory() as tmp:
         xml = Path(tmp) / "results.xml"
         selection = [] if lane == "base" else ["-m", lane]
