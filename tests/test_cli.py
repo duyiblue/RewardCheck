@@ -62,6 +62,8 @@ def test_exit_codes_tell_a_pass_a_contradiction_and_missing_evidence(tmp_path, h
         ["check", "good", "--baseline", "missing.json"],
         ["check", "good", "--max-p99", "0.1"],
         ["check", "good", "--min-prompts", "4"],
+        ["check", "good", "--max-gap", "1"],
+        ["check", "good", "--max-p99", ".1", "--max-tail-rate", ".1", "--max-gap", "inf"],
         ["check", "good", "--baseline", "healthy.json", "--min-prompts", "4"],
         ["check", "good", "--max-p99", "0.1", "--max-tail-rate", "0.1", "--min-prompts", "0"],
         ["plan", "good"],
@@ -315,3 +317,15 @@ def test_early_repeats_must_name_a_capture_and_a_known_measurement(tmp_path):
         parity.check(case, before_later={"prefill": {}})
     with pytest.raises(ValueError, match="before_later"):
         parity.check(case, before=case, before_later={"other": {}})
+
+
+def test_a_single_rare_change_can_have_its_own_limit(tmp_path):
+    a, c, ids, prompts = scores()
+    c[0][31] = a[0][31] - 1.1
+    parity.save(trace(a, c, ids, prompts), tmp_path)
+    command = ["parity", "check", str(tmp_path), "--max-p99", ".15", "--max-tail-rate", ".05"]
+    assert main(command) == 0
+    assert main([*command, "--max-gap", "1"]) == 1
+    result = json.loads((tmp_path / "report.json").read_text())
+    assert result["gate"]["max_gap"] == 1 and result["first"] == {"s0": 31}
+    assert result["coverage"]["scores"] == "FAIL"

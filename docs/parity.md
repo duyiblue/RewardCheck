@@ -147,7 +147,7 @@ The file also names the runs, the environment and the longest sequence behind th
 
 Averages hide small defects. The check also looks at first and last tokens, short and long prefixes, your own `buckets` and the densest stretch inside each response. It compares each with the rest of the batch and allows for the number of places it looked at.
 
-**Calibrated limits find what limits set by hand allow.** With a tail rate of 2%, a fault in one token of 200 is within the limits. In [simulated batches](validation/parity.md#numerical-stress) limits from four healthy runs found nearly all such faults without a false alarm.
+**Set a per-token limit for rare faults.** One token with a threefold change can pass both the p99 and tail-rate checks, even after calibration. If such a change is unacceptable, set a bound in nats before testing. For example, `--max-p99 0.15 --max-tail-rate 0.05 --max-gap 1.0` fails any gap above 1 nat (a factor of about 2.72). The CLI requires a finite `--max-gap` of at least ln 2 with manual limits. A baseline supplies its own limit. Check the false alarm rate on fresh runs in your environment.
 
 ## Capture a batch
 

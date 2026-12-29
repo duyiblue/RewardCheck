@@ -45,6 +45,7 @@ def _parser() -> argparse.ArgumentParser:
     one.add_argument("--baseline", type=Path, help="limits written by the baseline action")
     one.add_argument("--max-p99", type=float, help="or set the limits by hand")
     one.add_argument("--max-tail-rate", type=float, help="share of tokens beyond a factor of 2")
+    one.add_argument("--max-gap", type=float, help="absolute log probability gap on any token")
     prompts = f"different prompts a pass needs, default: {PROMPTS}"
     one.add_argument("--min-prompts", type=int, help=prompts)
     one.add_argument("--before", type=Path, help="the same job captured before its first update")
@@ -83,14 +84,15 @@ def _home(run: Path) -> Path:
 
 def _limits(args: argparse.Namespace) -> parity.Gate | None:
     limits = args.max_p99, args.max_tail_rate
-    if args.baseline and (*limits, args.min_prompts) != (None, None, None):
+    manual = any(x is not None for x in (*limits, args.min_prompts, args.max_gap))
+    if args.baseline and manual:
         raise ValueError("give either --baseline or limits, not both")
-    if None in limits and (*limits, args.min_prompts) != (None, None, None):
+    if None in limits and manual:
         raise ValueError("--max-p99 and --max-tail-rate belong together")
     if args.baseline:
         return parity.Gate.load(args.baseline)
     few = PROMPTS if args.min_prompts is None else args.min_prompts
-    return None if None in limits else parity.Gate(*limits, min_prompts=few)
+    return None if None in limits else parity.Gate(*limits, min_prompts=few, max_gap=args.max_gap)
 
 
 def _check(args: argparse.Namespace) -> int:

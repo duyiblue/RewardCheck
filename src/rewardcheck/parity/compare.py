@@ -64,8 +64,8 @@ class Gate:
             raise ValueError("a gate needs max_p99 > 0 and max_tail_rate in [0, 1)")
         if not (1 < self.ratio < math.inf and self.min_tokens >= 1 and self.min_prompts >= 1):
             raise ValueError("a gate needs ratio > 1, min_tokens >= 1 and min_prompts >= 1")
-        if self.max_gap is not None and not self.max_gap >= self.tail:
-            raise ValueError("max_gap cannot be tighter than log(ratio)")
+        if self.max_gap is not None and not self.tail <= self.max_gap < math.inf:
+            raise ValueError("max_gap must be finite and at least log(ratio)")
         object.__setattr__(self, "runs", tuple(self.runs))
         object.__setattr__(self, "captures", tuple(self.captures))
         if self.captures and (
