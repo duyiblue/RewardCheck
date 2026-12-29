@@ -1132,6 +1132,35 @@ def test_verl_full_input_ids_keep_the_prefix_without_separate_prompts(wrap):
     )
 
 
+@pytest.mark.parametrize("attention", [False, True])
+def test_verl_full_forward_missing_a_whole_prompt_cannot_match_the_engine(attention):
+    a, c, ids, prompts = scores()
+    # When the attention mask spans only responses there is no separate prompt width.
+    engine = ids.copy() if attention else [p + r for p, r in zip(prompts, ids, strict=True)]
+    engine[3] = prompts[3] + ids[3]
+    inputs = engine.copy()
+    inputs[3] = ids[3]
+    batch = {
+        "input_ids": inputs,
+        "responses": ids,
+        "response_mask": [[1] * len(row) for row in ids],
+        "rollout_log_probs": a,
+        "old_log_probs": c,
+    }
+    if attention:
+        batch["attention_mask"] = batch["response_mask"]
+    asked = replace(EVIDENCE, inputs_matched=None)
+    for evidence in (EVIDENCE, asked):
+        case = parity.from_verl(batch, engine_ids=engine, evidence=evidence)
+        report = parity.check(case, gate=GATE)
+        assert case.evidence.inputs_matched is False
+        assert report.status == "FAIL" and report.worst.startswith("sample=3 ")
+    del batch["input_ids"]
+    case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert case.evidence.inputs_matched is None
+    assert parity.check(case, gate=GATE).status == "UNKNOWN"
+
+
 def test_masked_slime_rows_cannot_establish_or_contradict_the_rollout_version():
     a, c, ids, prompts = scores()
     masks = [[int(i != 0)] * len(row) for i, row in enumerate(ids)]

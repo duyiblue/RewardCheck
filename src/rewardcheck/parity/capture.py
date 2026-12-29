@@ -590,7 +590,9 @@ def _verl_inputs(
         compared &= row.context is not None or bool(before)
         incomplete |= engine is not None and recorded is None
         if recorded is not None:
-            theirs = recorded if row.context is not None or before else recorded[-size:]
+            # A full forward with a zero-length prefix can still contradict the engine.
+            full = inputs is not None or row.context is not None
+            theirs = recorded if full else recorded[-size:]
             if tail and len(before) + size < len(theirs) <= len(before) + width:
                 incomplete = True  # the engine reports extra tokens where the mask ends
                 theirs = theirs[: len(before) + size]
