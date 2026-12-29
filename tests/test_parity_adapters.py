@@ -1147,3 +1147,83 @@ def test_masked_slime_rows_cannot_establish_or_contradict_the_rollout_version():
         row["weight_versions"] = ["17"]
     case = parity.from_slime(rollout, train, evidence=evidence)
     assert case.evidence.rollout_revision == "17" and not case.problems
+
+
+@pytest.mark.parametrize("missing", ["responses", "token", "engine_ids", "both", "all"])
+def test_missing_verl_ids_do_not_prove_a_match_or_hide_another_conflict(missing):
+    a, c, ids, prompts = scores()
+    batch = verl(a, c, ids, prompts)
+    engine = [p + r for p, r in zip(prompts, ids, strict=True)]
+    asked = replace(EVIDENCE, inputs_matched=None)
+    for i in range(len(ids)) if missing == "all" else (2,):
+        if missing == "token":
+            batch["responses"][i][0] = None
+        elif missing != "engine_ids":
+            batch["responses"][i] = None
+        if missing in ("both", "engine_ids", "all"):
+            engine[i] = None
+    case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert case.evidence.inputs_matched is None
+    assert parity.check(case, gate=GATE).status == "UNKNOWN"
+    if missing != "all":
+        engine[3][0] += 1
+        case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+        result = parity.check(case, gate=GATE)
+        assert (result.status, result.worst) == ("FAIL", "sample=3 prompt_token=0")
+
+
+@pytest.mark.parametrize("use_keys", [False, True])
+def test_verl_missing_scores_do_not_shift_or_suppress_input_checks(use_keys):
+    a, c, ids, prompts = scores()
+    batch = verl(a, c, ids, prompts)
+    engine = [p + r for p, r in zip(prompts, ids, strict=True)]
+    names = [f"r{i + 9}" for i in range(len(ids))] if use_keys else None
+    batch["old_log_probs"][1] = None
+    case = parity.from_verl(batch, engine_ids=engine, keys=names, evidence=EVIDENCE)
+    assert parity.check(case, gate=GATE).status == "UNKNOWN"
+    engine[3][0] += 1
+    case = parity.from_verl(batch, engine_ids=engine, keys=names, evidence=EVIDENCE)
+    result = parity.check(case, gate=GATE)
+    assert result.status == "FAIL"
+    assert result.worst == f"sample={names[3] if use_keys else '3'} prompt_token=0"
+
+
+def test_unpadded_verl_forward_ids_supply_real_prompts_for_the_gate():
+    a, c, ids, prompts = scores()
+    engine = [p + r for p, r in zip(prompts, ids, strict=True)]
+    batch = {
+        "input_ids": engine,
+        "responses": ids,
+        "response_mask": [[1] * len(row) for row in ids],
+        "rollout_log_probs": a,
+        "old_log_probs": c,
+    }
+    asked = replace(EVIDENCE, inputs_matched=None)
+    case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert [row.context for row in case.rows] == list(map(tuple, prompts))
+    assert [row.prompt for row in case.rows] == list(map(len, prompts))
+    assert len({row.prefix for row in case.rows}) == len(prompts)
+    assert parity.check(case, gate=parity.Gate(0.15, 0.05)).ok
+
+
+def test_verl_no_attention_does_not_count_right_padding_as_a_sampled_token():
+    batch = {
+        "responses": [[1, 2, 0]],
+        "prompts": [[7, 8]],
+        "input_ids": [[7, 8, 1, 2, 0]],
+        "response_mask": [[1, 1, 0]],
+        "rollout_log_probs": [[-0.4, -0.8, 0]],
+        "old_log_probs": [[-0.405, -0.79, 0]],
+    }
+    gate = replace(GATE, min_tokens=2)
+    asked = replace(EVIDENCE, inputs_matched=None)
+    engine = [[7, 8, 1, 2]]
+    case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert parity.check(case, gate=gate).ok
+    engine[0][3] = 9
+    case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert parity.check(case, gate=gate).worst == "sample=0 response_token=1"
+    engine[0][3] = 2
+    del batch["prompts"]
+    case = parity.from_verl(batch, engine_ids=engine, evidence=asked)
+    assert parity.check(case, gate=gate).status == "UNKNOWN"

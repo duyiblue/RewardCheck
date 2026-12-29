@@ -462,11 +462,13 @@ def from_verl(
             return Trace(
                 (), evidence, (_unknown("the columns hold different sample counts"),), origin
             )
+    # A partially absent ID row cannot establish that this response was compared.
+    tokens = [row if row is None or None not in row else None for row in tokens]
     if attention is not None:
         # A padded batch has left-padded prompts and right-padded responses. The attention
         # mask includes tool output, even when response_mask does not train on it.
         seen = []
-        for row, own in zip(attention, tokens, strict=True):
+        for row, own in zip(attention, masks, strict=True):
             width = len(row) - len(own)
             if width < 0 or any(m not in (0, 1) for m in row):
                 return Trace((), evidence, (_unknown("invalid attention_mask"),), origin)
@@ -480,30 +482,37 @@ def from_verl(
         if padded is not None and lengths is not None:
             for i, (ids, row) in enumerate(zip(padded, seen, strict=True)):
                 width = len(attention[i]) if from_input else len(row)
-                if ids is None or len(ids) != width:
+                if ids is not None and len(ids) != width:
                     return Trace(
                         (), evidence, (_unknown("token IDs do not cover attention_mask"),), origin
                     )
             prompts = [
-                [t for t, kept in zip(ids, row, strict=False) if kept]
+                [t for t, kept in zip(ids, row, strict=False) if kept] if ids is not None else None
                 for ids, row in zip(padded, seen, strict=True)
             ]
-    elif hasattr(prompts, "shape") and not getattr(prompts, "is_nested", False):
-        prompts = None  # padding cannot be told from text
-    prompts = _plain(prompts)
+    else:
+        if hasattr(prompts, "shape") and not getattr(prompts, "is_nested", False):
+            prompts = None  # a dense prompt tensor alone does not tell us its padding
+        prompts = list(_plain(prompts)) if prompts is not None else [None] * len(tokens)
+        if inputs is not None:
+            # With no trailing padding, preserve prefixes for replay and prompt counting.
+            for i, (fed, own) in enumerate(zip(inputs, masks, strict=True)):
+                if prompts[i] is None and fed and own and own[-1] and len(fed) > len(own):
+                    prompts[i] = fed[: -len(own)]
+    # Rows with invalid scores are omitted. Keep indexing the original columns by ID.
+    names = list(range(len(tokens)) if keys is None else _plain(keys))
     trace = from_arrays(
         rollout=a, actor=c, mask=masks, responses=tokens, prompts=prompts,
-        keys=keys, buckets=buckets, evidence=evidence, origin=origin, lengths=lengths,
+        keys=names, buckets=buckets, evidence=evidence, origin=origin, lengths=lengths,
     )  # fmt: skip
-    if len(trace.rows) == len(tokens):
-        trace = _verl_inputs(trace, inputs, engine, attention)
+    trace = _verl_inputs(trace, inputs, engine, attention, {str(k): i for i, k in enumerate(names)})
     bounds = [_plain(get(name)) for name in ("min_global_steps", "max_global_steps")]
     evidence, clash = _verl_weights(trace.evidence, bounds, masks)
     experts = _split(get("routed_experts"))
     if (
         experts is not None
         and len(experts) == len(tokens)
-        and (attention or prompts)
+        and (attention or (prompts and None not in prompts))
         and evidence.routes is None
         and not trace.problems
     ):
@@ -520,21 +529,34 @@ def from_verl(
     return replace(trace, evidence=evidence, problems=(*trace.problems, *clash))
 
 
-def _verl_inputs(trace: Trace, inputs: Any, engine: Any, attention: Any) -> Trace:
+def _verl_inputs(
+    trace: Trace, inputs: Any, engine: Any, attention: Any, at: Mapping[str, int]
+) -> Trace:
     """Compare both copies of the trainer inputs and, independently, what the engine saw."""
     found = list(trace.problems)
     compared = engine is not None and any(any(r.mask) for r in trace.rows)
-    for i, row in enumerate(trace.rows):
-        if not any(row.mask) or row.tokens is None:
+    incomplete = False
+    for row in trace.rows:
+        end = _end(row.mask)
+        if not end:
             continue
-        width = len(row.mask)
+        if row.tokens is None:
+            incomplete = True
+            continue
+        i, width = at[row.key], len(row.mask)
         kept = attention[i] if attention is not None else None
-        size = sum(map(bool, kept[-width:])) if kept is not None else width
-        if _end(row.mask) > size:
+        size = sum(map(bool, kept[-width:])) if kept is not None else end
+        if end > size:
             t = next(t for t in range(size, width) if row.mask[t])
             found.append(_fail("attention_mask drops a generated token", place(row.key, t)))
             continue
         before = row.context or ()
+        tail = kept is None and size < width
+        if tail and row.context is None and (inputs is not None or engine is not None):
+            found.append(
+                _unknown("need attention_mask to separate prompt and padding", place(row.key))
+            )
+            continue
         if inputs is not None:
             fed = inputs[i]
             if fed is None or (kept is not None and len(fed) != len(kept)):
@@ -542,10 +564,10 @@ def _verl_inputs(trace: Trace, inputs: Any, engine: Any, attention: Any) -> Trac
                 continue
             if kept is not None:
                 fed = [x for x, use in zip(fed, kept, strict=True) if use]
-            if row.context is None:
-                # input_ids still contains the full prefix when the prompts column is
-                # absent. Keep it for comparison with the independent engine record.
-                before = tuple(fed[:-size])
+                if row.context is None:
+                    before = tuple(fed[:-size])
+            elif tail and len(fed) <= len(before) + width:
+                fed = fed[: len(before) + size]
             split = _divergence(
                 row.key,
                 fed,
@@ -557,15 +579,17 @@ def _verl_inputs(trace: Trace, inputs: Any, engine: Any, attention: Any) -> Trac
                 found.append(split)
                 continue
         recorded = engine[i] if engine is not None else None
-        compared &= recorded is not None and (row.context is not None or bool(before))
+        compared &= row.context is not None or bool(before)
+        incomplete |= engine is not None and recorded is None
         if recorded is not None:
-            full = row.context is not None or inputs is not None
-            end = size if kept is not None or inputs is not None else _end(row.mask)
-            theirs = recorded if full else recorded[-end:]
+            theirs = recorded if row.context is not None or before else recorded[-size:]
+            if tail and len(before) + size < len(theirs) <= len(before) + width:
+                incomplete = True  # the engine reports extra tokens where the mask ends
+                theirs = theirs[: len(before) + size]
             split = _divergence(
                 row.key,
                 theirs,
-                [*before, *row.tokens[:end]],
+                [*before, *row.tokens[:size]],
                 len(before),
                 "the engine and the trainer",
             )
@@ -574,6 +598,8 @@ def _verl_inputs(trace: Trace, inputs: Any, engine: Any, attention: Any) -> Trac
     evidence = trace.evidence
     if any(problem.status == "FAIL" for problem in found):
         evidence = replace(evidence, inputs_matched=False)
+    elif incomplete and evidence.inputs_matched is not False:
+        evidence = replace(evidence, inputs_matched=None)
     elif compared and not found and evidence.inputs_matched is None:
         evidence = replace(evidence, inputs_matched=True)
     return replace(trace, evidence=evidence, problems=tuple(found))
