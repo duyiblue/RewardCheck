@@ -76,6 +76,7 @@ FAIL [arrays, A engine vs C trainer, responses=8, tokens=768, weights=7, limits 
   FAIL parity_token sample=s7 response_token=11 expected=-0.689271 observed=-1.75032 delta=-1.06105 the only token off by more than 0.693
   FAIL parity_token sample=s4 response_token=0 expected=-0.869394 observed=-1.85453 delta=-0.985132 the only token off by more than 0.693
   FAIL parity_token sample=s5 response_token=2 expected=-3.58612 observed=-4.28139 delta=-0.69527 the only token off by more than 0.693
+  UNKNOWN parity_prefill A/B exceeds the limits on repeat scores, parity_p99 at all tokens: 99% of the tokens should stay within this gap
   note: prefill agrees with the trainer at 27 of 27 tokens beyond the limit, so look at the generation path, its cache and what it records as the score
   coverage: scores=FAIL sampling=UNKNOWN correction=NOT_CHECKED
   next: compare_score_definition_first_token_and_cache
@@ -200,7 +201,7 @@ Check the engine’s actual `logprobs_mode`. Declare `transform="temperature=0.8
 
 If you already applied rejection sampling, set `after_correction=True` and pass the original response mask as `mask=`. Rejection alone can leave no weights or other marker. A repeated score can be a rejected token shared by multiple completions. Never rely on the padding heuristic to reconstruct a lost mask.
 
-`from_verl` cross-checks the trainer's `input_ids` against the split fields, including attended tool outputs. An active row missing response IDs cannot establish a batch-wide match. Errors on other rows remain visible. An unpadded `input_ids` row can supply the prompt when the split prompt is missing. Pass `attention_mask` on padded batches to distinguish tool output from padding. An ambiguous boundary leaves the comparison UNKNOWN.
+`from_verl` cross-checks the trainer's `input_ids` against the split fields, including attended tool outputs. An active row missing response IDs cannot establish a batch-wide match. Errors on other rows remain visible. An unpadded `input_ids` row can supply the prompt when the split prompt is missing. When you provide `engine_ids`, the full forward must match. A missing trainer prompt fails even if the responses match and you set `inputs_matched=True`. Pass `attention_mask` on padded batches to distinguish tool output from padding. An ambiguous boundary leaves the comparison UNKNOWN.
 
 Record both weight bounds per generated answer. In slime, record a version for every generation segment. Partial records cannot establish a common revision.
 
@@ -340,12 +341,14 @@ Run the steps with your own launcher. Each one gets a directory `runs/step17/tri
 |---|---|---|
 | `prefill` | `prefill.json`, `prefill_again.json`, `actor_again.json` | |
 | `layer_diff` | `layers.jsonl` from the comparator | `expected` with the `names` and `layers` it should hold |
-| `r3_control`, `r3_replay`, `r3_rollback` | A capture of the same responses, tokens and engine scores | |
+| `r3_control`, `r3_replay`, `r3_rollback` | A capture of the same responses, tokens, buckets and engine scores | |
 | `holdout_short_original`, `holdout_short_recipe`, the same for `long` | A capture of new prompts, the same ones for both | `production_batch` |
 | `after_update` | A capture after one optimizer step and weight transfer | `update_finite`, `weights_changed`, `loss_inputs` |
 | `performance` | | `tokens_per_s` with `original` and `recipe`, `equal_work`, `peak_gib`, `options`, `environment` |
 
-Write captures with `parity.save`, including the original prompt and response IDs. Public copies cannot certify a replay. Original controls may exceed numerical limits, but missing inputs, invalid scores, unexplained masks and other measurement errors block certification. The verifier checks each supplied prefill and repeat before it can accept a control, a rollback or a holdout. This includes repeats on positions where A and C agreed. It uses those same measured results for certification and includes them in `trials.jsonl`. An unchanged `next_probe` only means the suggested next measurement is the same.
+Write captures with `parity.save`, including the original prompt and response IDs. Public copies cannot certify a replay. Original controls may exceed numerical limits, but missing inputs, invalid scores, unexplained masks and other measurement errors block certification. The verifier checks each supplied prefill and repeat before accepting a control, a rollback or a holdout.
+
+Repeat checks cover all shared positions, including those where A and C agreed. The same limits apply to the batch, declared buckets, slices such as first tokens and stretches within a response. For example, four first tokens can disagree enough to block certification even if the overall p99 is small. Each prefill must agree with A, including where both prefills scored the same tokens. The verifier records the findings in `trials.jsonl` and uses them for certification even if `next_probe` stays the same.
 
 A run counts only if all of this holds.
 
