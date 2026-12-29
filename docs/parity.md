@@ -47,8 +47,19 @@ FAIL [arrays, A engine vs C trainer, responses=1, tokens=4, weights=step17, limi
   FAIL parity_p99 expected=0.15 observed=1.5 delta=+1.35 99% of the tokens should stay within this gap
   FAIL parity_tail expected=0.05 observed=0.25 delta=+0.2 share of tokens whose probability changed by more than x2
   FAIL parity_token sample=0 response_token=2 expected=-0.02 observed=-1.52 delta=-1.5 the only token off by more than 0.693
+  coverage: scores=FAIL sampling=UNKNOWN correction=NOT_CHECKED
   next: collect_prefill_B_and_repeats
 ```
+
+Read `report.coverage` in Python or `coverage` in the JSON report.
+
+| Field | What it tells you |
+|---|---|
+| `scores` | The verdict on the recorded scores and evidence, including any prefill and repeat checks, with the sampling comparison excluded. |
+| `sampling` | Whether A agrees with `processed` on the active sampled tokens, allowing for rounding. A declaration alone leaves this UNKNOWN. Agreement cannot verify the rest of the distribution. |
+| `correction` | Always NOT_CHECKED here. Call [`check_correction`](#check-the-correction-that-reaches-the-loss) on the weights and mask read by the loss. |
+
+A score-only check can pass without a sampling record. If your job requires both, check `report.ok and report.coverage["sampling"] == "PASS"`. A disagreement fails the overall check. Providing processed scores on only some active rows leaves an otherwise passing check UNKNOWN.
 
 Set `source="bypass_copy"` and the same numbers give **UNKNOWN**. There the trainer reuses the engine's scores, so even a difference of zero proves nothing.
 
@@ -66,6 +77,7 @@ FAIL [arrays, A engine vs C trainer, responses=8, tokens=768, weights=7, limits 
   FAIL parity_token sample=s4 response_token=0 expected=-0.869394 observed=-1.85453 delta=-0.985132 the only token off by more than 0.693
   FAIL parity_token sample=s5 response_token=2 expected=-3.58612 observed=-4.28139 delta=-0.69527 the only token off by more than 0.693
   note: prefill agrees with the trainer at 27 of 27 tokens beyond the limit, so look at the generation path, its cache and what it records as the score
+  coverage: scores=FAIL sampling=UNKNOWN correction=NOT_CHECKED
   next: compare_score_definition_first_token_and_cache
 ```
 
@@ -332,7 +344,7 @@ Write captures with `parity.save`, including the original prompt and response ID
 - It lists the options it ran with, and they equal those in `plan.json`. The name of a run, its records, its evaluation, its data files, seeds and length and the checkpoint it starts from may differ.
 - It has a `run_id` of its own, and the `environment` and the weight revision of the case. All runs start from one checkpoint.
 - `r3_control` fails again at most of the tokens that failed in the case. Otherwise recording the experts changes the failure, or it comes and goes.
-- It makes the same statements about its scores as the case: `raw_t1_unfiltered`, `transform` and `bitwise`.
+- It makes the same statements about its scores as the case: `raw_t1_unfiltered`, `transform`, `selected` and `bitwise`.
 - The `r3` steps may replay stored responses. From then on the engine answers the prompts itself, with another seed if it is deterministic. Answers taken from an earlier run are recognized by their scores. Both configurations get the same prompts equally often, and none of the case.
 - Runs with the recipe hold a complete record of their own experts.
 - Speed was measured at equal work, concurrency and warm-up, which `equal_work` states.
@@ -371,7 +383,7 @@ To drive your own cluster, implement the two methods of [`parity.Runner`](../src
 
 ## Check the correction that reaches the loss
 
-Use `precision="float32"` or `"float64"` for the arithmetic that produced the correction. If omitted, rounding-sensitive boundary judgements return UNKNOWN. Masks must be binary, weights finite and nonnegative, and bounds finite, positive and ordered. Both endpoints are included.
+Use `precision="float32"` or `"float64"` for the arithmetic that produced the correction. If omitted, rounding-sensitive boundary judgements return UNKNOWN. Masks must be binary, weights finite and nonnegative, and bounds finite, positive and ordered. Both endpoints are included. Nonzero weights must match within a relative error of 0.0001. Zero must match exactly.
 
 Truncated importance weights soften a mismatch. `check_correction` recomputes token-level weights and rejection from A and C, and compares them with what the loss received.
 

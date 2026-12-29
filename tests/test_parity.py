@@ -820,9 +820,16 @@ def test_a_token_drawn_with_other_odds_than_recorded_is_a_defect(tmp_path):
         ]
 
     plain = parity.check(trace(a, c, ids, prompts), gate=GATE)
-    assert plain.ok and judge(a) == plain
+    assert plain.ok and judge(a) == replace(plain, sampling="PASS")
+    assert plain.as_dict()["coverage"] == {
+        "scores": "PASS",
+        "sampling": "UNKNOWN",
+        "correction": "NOT_CHECKED",
+    }
+    assert "scores=PASS sampling=UNKNOWN correction=NOT_CHECKED" in str(plain)
     assert judge([[float(f"{x:.4g}") for x in row] for row in a]).ok  # rounded when it was stored
     cooled = judge([[x / 0.7 for x in row] for row in a])
+    assert cooled.coverage == dict(plain.coverage, sampling="FAIL")
     assert cooled.next_probe == "recapture_raw_scores_at_temperature_1", cooled
     (found,) = [f for f in cooled.findings if f.status == "FAIL"]
     first = next(t for t, x in enumerate(a[0]) if x / 0.7 - x < -0.005)
@@ -850,6 +857,8 @@ def test_a_token_drawn_with_other_odds_than_recorded_is_a_defect(tmp_path):
     mask = [[int(t % 9 != 4) for t in range(len(row))] for row in a]
     gone = [[x if t % 9 != 4 else None for t, x in enumerate(row)] for row in a]
     assert judge(gone, mask=mask).ok
+    single = [[int(i != 0 or t != 4) for t in range(len(row))] for i, row in enumerate(a)]
+    assert judge(a, mask=single).ok
     short = judge([a[0][:-1], *a[1:]])
     assert short.status == "FAIL" and "processed for" in str(short)
     assert "different sample counts" in str(judge(a[1:]))
@@ -1371,12 +1380,13 @@ def test_repeated_passes_do_not_inherit_sampling_scores():
     assert names(result) == {"parity_sampling"}
 
 
-def test_two_rejected_copies_of_one_token_are_not_padding():
+@pytest.mark.parametrize("roundoff", [0.0, 0.001])
+def test_two_rejected_copies_of_one_token_are_not_padding(roundoff):
     a, c, ids, prompts = scores()
     prompts[1] = prompts[0]
     ids[1][0] = ids[0][0]
     a[0][0] = a[1][0] = -0.004
-    c[0][0] = c[1][0] = -3.1
+    c[0][0], c[1][0] = -3.1, -3.1 + roundoff
     kept = [[int(i >= 2 or t != 0) for t in range(len(row))] for i, row in enumerate(a)]
     limits = replace(GATE, max_gap=math.log(4))
     assert check(a, c, ids, prompts, gate=limits).status == "FAIL"
@@ -1407,3 +1417,29 @@ def test_outcome_selected_responses_do_not_support_a_mean_ratio_test():
     c[0] = [x - 2 for x in a[0]]
     selected = trace(a, c, ids, prompts, evidence=case.evidence)
     assert parity.check(selected, gate=GATE).status == "FAIL"
+
+
+def test_a_partial_sampling_column_cannot_clear_a_whole_batch(tmp_path):
+    a, c, ids, prompts = scores()
+    full = trace(a, c, ids, prompts, processed=a)
+    partial = replace(full, rows=(replace(full.rows[0], processed=None), *full.rows[1:]))
+    parity.save(partial, tmp_path)
+    result = parity.check(parity.load(tmp_path), gate=GATE)
+    assert result.status == "UNKNOWN" and result.next_probe == "complete_the_capture"
+    assert result.coverage["scores"] == "PASS" and result.coverage["sampling"] == "UNKNOWN"
+    assert names(result) == {"parity_sampling"}
+    a[0][0], c[0][0] = -0.001, -0.001
+    broken = [[*row] for row in a]
+    broken[0][0] = 0.001  # a positive log probability inside the rounding allowance
+    result = parity.check(trace(a, c, ids, prompts, processed=broken), gate=GATE)
+    assert result.sampling == result.status == "FAIL"
+    assert "invalid processed score" in str(result)
+
+
+def test_mean_drift_does_not_hide_a_direct_prefill_contradiction():
+    a, _, ids, prompts = scores()
+    c = [[x - 0.02 for x in row] for row in a]
+    b = b_of([[x - 2 for x in row] for row in a], ids)
+    result = check(a, c, ids, prompts, prefill=b)
+    assert result.status == "FAIL" and names(result) == {"parity_mean", "parity_prefill"}
+    assert result.next_probe == "fix_prefill_scoring"

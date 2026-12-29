@@ -119,6 +119,13 @@ class Result(Report):
     evidence: Evidence | None = None  # as the capture recorded it
     job_differs: tuple[str, ...] = ()  # options of the job that this run did not have
     responses: Mapping[str, Mapping[str, float | None]] = field(default_factory=dict)
+    sampling: str = "UNKNOWN"  # agreement with recorded post-sampling scores on active tokens
+
+    @property
+    def coverage(self) -> dict[str, str]:
+        """Keep a score verdict separate from sampling evidence and loss correction."""
+        scores = Report(tuple(f for f in self.findings if f.check != "parity_sampling"))
+        return {"scores": scores.status, "sampling": self.sampling, "correction": "NOT_CHECKED"}
 
     def as_report(self) -> Report:
         return Report(self.findings, self.boundary, self.note)
@@ -127,6 +134,7 @@ class Result(Report):
         recorded = asdict(self.evidence) if self.evidence else {}
         return {
             "status": self.status,
+            "coverage": self.coverage,
             "scope": self.boundary,
             "evidence": {name: value for name, value in recorded.items() if value is not None},
             "job_differs": self.job_differs,
@@ -141,7 +149,8 @@ class Result(Report):
         }
 
     def __str__(self) -> str:
-        text = super().__str__()
+        details = " ".join(f"{name}={status}" for name, status in self.coverage.items())
+        text = f"{super().__str__()}\n  coverage: {details}"
         return f"{text}\n  next: {self.next_probe}" if self.next_probe else text
 
 
@@ -263,12 +272,11 @@ def _left_out(rows: Sequence[Row]) -> tuple[list[Finding], str, tuple[Row, ...]]
     filler = {a for a, n in times.items() if n > 1 and 2 * n >= len(hidden)}
     for (i, t, a, _), (*_, b, _), (j, u, c, _) in zip(hidden, hidden[1:], hidden[2:], strict=False):
         filler |= {a} if a == b == c and (i, t + 2) == (j, u) else set()
-    # Completions of the same prompt can share a rejected token and both scores.
-    # A repeated pair with a real discrepancy is not evidence of padding.
-    pairs = Counter((t, a, c) for _, t, a, c in hidden if is_score(c) and c != 0)
+    # Rejected tokens can share an engine score even when the trainer rounds differently.
+    pairs = Counter((t, a) for _, t, a, c in hidden if is_score(c) and c != 0)
     spots: dict[int, dict[int, float]] = {}
     for i, t, a, c in hidden:
-        if a not in filler or (pairs[t, a, c] > 1 and abs(c - a) > LEVELS[0]):
+        if a not in filler or (pairs[t, a] > 1 and abs(c - a) > LEVELS[0]):
             real = is_score(c) and (abs(c - a) < 0.01 or (c != 0 and fills[c] == 1))
             spots.setdefault(i, {})[t] = c if real else a - UNSCORED
     if not spots:
@@ -286,11 +294,12 @@ def _left_out(rows: Sequence[Row]) -> tuple[list[Finding], str, tuple[Row, ...]]
     i, first = next((i, min(own)) for i, own in spots.items())
     note = f"the mask leaves out {sum(map(len, spots.values()))} tokens the engine scored, the "
     note += f"first at {place(rows[i].key, first)}"
-    whole = list(rows)
+    # This recheck asks about hidden A/C gaps only. A sampling record can omit hidden tokens.
+    whole = [replace(row, processed=None) for row in rows]
     for i, own in spots.items():
         mask = tuple(kept or t in own for t, kept in enumerate(rows[i].mask))
         actor = tuple(own.get(t, c) for t, c in enumerate(rows[i].actor))
-        whole[i] = replace(rows[i], mask=mask, actor=actor, processed=None)
+        whole[i] = replace(whole[i], mask=mask, actor=actor)
     return [], note, tuple(whole)
 
 
@@ -334,15 +343,35 @@ def _drawn(rows: Sequence[Row]) -> list[Finding]:
         for t, (a, x, kept) in enumerate(
             zip(row.rollout, row.processed or (), row.mask, strict=False)
         )
-        if kept and is_score(a) and not abs(x - a) <= 0.005 * max(1, -a)
+        if kept and is_score(a) and (not is_score(x) or abs(x - a) > 0.005 * max(1, -a))
     ]
     if not odd:
+        present = {row.processed is not None for row in rows if any(row.mask)}
+        if len(present) > 1:
+            reason = "processed scores are missing for some active responses"
+            return [Finding("UNKNOWN", "parity_sampling", reason=reason)]
         return []
     key, t, a, x = odd[0]
     reason = f"first of {len(odd)} tokens drawn with other odds than the engine recorded, so a "
     reason += "temperature, a filter or a penalty acted on them"
+    if not is_score(x):
+        reason = f"first of {len(odd)} discrepancies, invalid processed score for a drawn token"
     drawn = x if math.isfinite(x) else None
     return [Finding("FAIL", "parity_sampling", place(key, t), a, drawn, reason)]
+
+
+def _sampling(trace: Trace, result: Result) -> str:
+    for finding in result.findings:
+        if finding.check == "parity_sampling":
+            return finding.status
+    if not result.metrics or trace.problems:
+        return "UNKNOWN"
+    for row in trace.rows:
+        if any(row.mask) and (row.processed is None or len(row.processed) != len(row.mask)):
+            return "UNKNOWN"
+        if any(kept and not is_score(a) for a, kept in zip(row.rollout, row.mask, strict=True)):
+            return "UNKNOWN"
+    return "PASS"
 
 
 def _capture(trace: Trace) -> str:
@@ -613,6 +642,7 @@ def check(
         result, note=_joined(result.note, prior, _longer(trace, gate), untested(differs), selected),
         metrics=metrics, evidence=trace.evidence, job_differs=differs,
         responses=_responses(trace, gate) if metrics else {},
+        sampling=_sampling(trace, result),
     )  # fmt: skip
 
 
@@ -682,7 +712,8 @@ def _compare(
     aside = f"{hidden}, and they were not compared" if hidden else ""
     findings += cut + (odd := _drawn(rows))
     probes += ["fix_response_mask"] if cut else []
-    probes += [RAW] if odd else []
+    if odd:
+        probes += [RAW if odd[0].status == "FAIL" else "complete_the_capture"]
     if not spots:
         reason = "no response token is left to compare"
         doubts.append((Finding("UNKNOWN", "parity", reason=reason), "collect_more_responses"))
@@ -748,11 +779,13 @@ def _compare(
         if reason:
             findings.append(Finding("UNKNOWN", "parity_mean", "", 1.0, mean, reason))
     # A shift alone warrants investigation. Only independent violations can make it fail.
-    if not verdict.findings and (astray or reason):
-        findings += [wrong] if astray else []
-        probe, note = (*probes, ALIGN if astray else cause)[0], _joined(unread, aside)
+    if not verdict.findings and astray:
+        findings.append(wrong)
+        probe, note = (*probes, ALIGN)[0], _joined(unread, aside)
         return Result(tuple(findings), scope, note, worst, probe, early, metrics, gate)
     if not verdict.findings:
+        if reason:
+            probes.append(cause)
         loss = rounded(rows, spots)
         lacking = [("parity_gate", too_few(rows, gate), "collect_more_responses")]
         if hidden and _compare(replace(trace, rows=whole_rows), gate).ok:

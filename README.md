@@ -80,6 +80,7 @@ rewardcheck parity check examples/parity/top-p --baseline examples/parity/limits
 ```text
 UNKNOWN [arrays, A engine vs C trainer, responses=8, tokens=768, weights=7, limits p99 0.161164 and 0.26% beyond x2 (4 healthy runs, 9216 tokens)]
   UNKNOWN parity_mean expected=1 observed=0.971635 delta=-0.0283654 a low ratio can reflect top-p, top-k, other filters, rounding or selection
+  coverage: scores=UNKNOWN sampling=UNKNOWN correction=NOT_CHECKED
   next: recapture_raw_scores_at_temperature_1
 ```
 
