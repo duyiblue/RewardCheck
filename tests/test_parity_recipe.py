@@ -1620,9 +1620,9 @@ def test_a_ratio_on_the_edge_of_a_range_is_inside():
     assert parity.check_correction(case, mask=[[1, 0, 0]], keep=inner).ok
     wrong = parity.check_correction(case, mask=ones, keep=inner)
     assert [(f.expected, f.observed) for f in wrong.findings] == [(0.0, 1.0)] * 2
-    # Four digits have to agree, relative to weights above one.
+    # Four digits have to agree relative to every nonzero weight.
     for off, status in ((0.9e-4, "PASS"), (1.2e-4, "FAIL")):
-        near = [[1.0 + off, high * (1 + off), low - off]]
+        near = [[1.0 + off, high * (1 + off), low * (1 - off)]]
         report = parity.check_correction(case, weights=near, cap=10)
         assert {f.status for f in report.findings} == {status}, report
         assert status == "PASS" or len(report.findings) == 3
@@ -1910,3 +1910,12 @@ def test_loss_receipts_cannot_pass_on_a_prefix_or_an_error_only_check(name):
 def test_loss_receipts_require_a_known_numerical_check(name):
     assert certify(loss_inputs=Report((Finding("PASS", name),))).ok
     assert certify(loss_inputs=Report((Finding("FAIL", name),))).status == "FAIL"
+
+
+@pytest.mark.parametrize("precision", [None, "float32", "float64"])
+def test_tiny_importance_weights_still_need_relative_accuracy(precision):
+    for a, c, cap, expected in [(-1, -1, 1e-5, 1e-5), (-0.5, -22, 2, math.exp(-20))]:
+        case = trace([[a]], [[c]])
+        assert parity.check_correction(case, weights=[[expected]], cap=cap, precision=precision).ok
+        bad = parity.check_correction(case, weights=[[1e-4]], cap=cap, precision=precision)
+        assert bad.status == "FAIL" and bad.findings[0].check == "correction_weight"

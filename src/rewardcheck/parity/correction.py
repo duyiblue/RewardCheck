@@ -74,7 +74,7 @@ def _rule(
 def _matches(x: float | None, expected: float) -> bool:
     if x is None or x < 0 or (x == 0) != (expected == 0):
         return False
-    return abs(x - expected) <= 1e-4 * max(1.0, expected)
+    return abs(x - expected) <= 1e-4 * expected
 
 
 def check_correction(
