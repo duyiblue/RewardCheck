@@ -119,7 +119,7 @@ rewardcheck parity baseline runs/healthy1 runs/healthy2 runs/healthy3 --output h
 rewardcheck parity check runs/step17 --baseline healthy.json
 ```
 
-Use three or more healthy runs with different prompts, each about as large as the batches you will check. All need complete evidence and the same `environment`. Without a history, set limits by hand with `parity.Gate` or `--max-p99` and `--max-tail-rate`, and `--min-prompts` for a batch with fewer than eight prompts. The report then calls them engineering limits. Without any limits you get the measurements and **UNKNOWN**.
+Use three or more healthy runs with different prompts, each about as large as the batches you will check. Record a distinct `run_id` for every baseline run and every held-out check, plus the same `environment` for all of them. Include device, dtype, model, engine version, parallelism and score mode. The baseline rejects repeated IDs and identical sets of active A/C score rows, even if renamed or reordered. These checks cannot prove independence. Hold out fresh jobs and measure alarm rates by prompt group and length, especially when errors cluster within responses. Rebuild old limits to enable duplicate detection. Without a history, set limits by hand with `parity.Gate` or `--max-p99` and `--max-tail-rate`, and `--min-prompts` for a batch with fewer than eight prompts. The report then calls them engineering limits. Without any limits you get the measurements and **UNKNOWN**.
 
 | Limit | What it bounds | `baseline` sets it to |
 |---|---|---|
@@ -364,6 +364,8 @@ After a pass the label reads `COMPATIBLE_ON_PROBES`, for these versions, devices
 To drive your own cluster, implement the two methods of [`parity.Runner`](../src/rewardcheck/parity/recipe.py) and call `parity.verify` from Python. A temperature change, another checkpoint, wider limits, skipped samples or copied scores are never proposed.
 
 ## Check the correction that reaches the loss
+
+Use `precision="float32"` or `"float64"` for the arithmetic that produced the correction. If omitted, rounding-sensitive boundary judgements return UNKNOWN. Masks must be binary, weights finite and nonnegative, and bounds finite, positive and ordered. Both endpoints are included.
 
 Truncated importance weights soften a mismatch. `check_correction` recomputes token-level weights and rejection from A and C, and compares them with what the loss received.
 

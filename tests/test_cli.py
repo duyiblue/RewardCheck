@@ -17,6 +17,7 @@ def save(home, seed=0, size=0.0, evidence=HERE, responses=16, **context):
     a, c, ids, prompts = scores(responses=responses, tokens=80, seed=seed)
     a, c = mismatch(a, c, size)
     keys = [f"user-{i}" for i in range(responses)]
+    evidence = replace(evidence, run_id=evidence.run_id or home.name)
     case = trace(a, c, ids, prompts, keys=keys, evidence=evidence)
     parity.save(case, home, framework="verl", options=OPTIONS, **context)
     return str(home)
@@ -143,7 +144,9 @@ def test_an_error_leaves_no_earlier_verdict_behind(tmp_path, healthy, monkeypatc
 
 def test_a_healthy_run_may_be_the_one_before_the_update(tmp_path, capsys):
     """The limits do not judge the runs they come from, but that says nothing about the job."""
-    runs = [save(tmp_path / str(i), evidence=replace(HERE, run_id=str(i))) for i in range(2)]
+    runs = [
+        save(tmp_path / str(i), seed=i, evidence=replace(HERE, run_id=str(i))) for i in range(2)
+    ]
     file, late = str(tmp_path / "healthy.json"), save(tmp_path / "late", seed=1, size=1.0)
     assert main(["parity", "baseline", *runs, "--output", file]) == 0
     assert main(["parity", "check", runs[0], "--baseline", file]) == 2
@@ -167,7 +170,9 @@ def test_a_baseline_can_ask_for_different_prompts(tmp_path, capsys):
     run, file = save(tmp_path / "good"), str(tmp_path / "limits.json")
     make = ["parity", "baseline", run, "--output", file, "--min-prompts"]
     assert main([*make, "16"]) == 0 and parity.Gate.load(file).min_prompts == 16
-    assert main(["parity", "check", run, "--baseline", file]) == 0
+    assert main(["parity", "check", run, "--baseline", file]) == 2
+    fresh = save(tmp_path / "fresh", seed=20)
+    assert main(["parity", "check", fresh, "--baseline", file]) == 0
     assert main([*make, "17"]) == 3
     assert "16 independent prompts, a pass needs at least 17" in capsys.readouterr().err
     few = save(tmp_path / "few", responses=7)

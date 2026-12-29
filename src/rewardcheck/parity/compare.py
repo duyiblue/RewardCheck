@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import struct
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -55,6 +57,7 @@ class Gate:
     source: str = "engineering limits"
     runs: tuple[str, ...] = ()  # the healthy runs they come from, which they cannot judge
     longest: int | None = None  # tokens of the longest prompt with its response in those runs
+    captures: tuple[str, ...] = ()  # score fingerprints independent of run names and row order
 
     def __post_init__(self) -> None:
         if not (0 < self.max_p99 < math.inf and 0 <= self.max_tail_rate < 1):
@@ -64,6 +67,13 @@ class Gate:
         if self.max_gap is not None and not self.max_gap >= self.tail:
             raise ValueError("max_gap cannot be tighter than log(ratio)")
         object.__setattr__(self, "runs", tuple(self.runs))
+        object.__setattr__(self, "captures", tuple(self.captures))
+        if self.captures and (
+            len(set(self.captures)) != len(self.captures)
+            or len(self.runs) != len(self.captures)
+            or len(set(self.runs)) != len(self.runs)
+        ):
+            raise ValueError("calibration needs distinct run IDs and distinct score captures")
 
     @property
     def tail(self) -> float:
@@ -335,6 +345,19 @@ def _drawn(rows: Sequence[Row]) -> list[Finding]:
     return [Finding("FAIL", "parity_sampling", place(key, t), a, drawn, reason)]
 
 
+def _capture(trace: Trace) -> str:
+    """Identify a reused measurement even after saving, sharing, renaming or repadding it."""
+    parts = []
+    for row in trace.rows:
+        digest = hashlib.sha256()
+        for a, c, kept in zip(row.rollout, row.actor, row.mask, strict=True):
+            if kept:
+                digest.update(struct.pack("!dd", a or 0.0, c or 0.0))
+        if any(row.mask):
+            parts.append(digest.digest())
+    return hashlib.sha256(b"".join(sorted(parts))).hexdigest()
+
+
 def _shortfall(
     trace: Trace, gate: Gate | None, tokens: int, buckets: Mapping[str, int]
 ) -> list[tuple[Finding, str]]:
@@ -347,7 +370,9 @@ def _shortfall(
     if gate.environment is not None and gate.environment != here:
         reason = f"the limits come from {gate.environment!r}, this case from {here!r}"
         found.append((reason, "calibrate_on_healthy_runs"))
-    if trace.evidence.run_id in gate.runs:
+    if gate.captures and trace.evidence.run_id is None:
+        found.append(("a calibrated check needs its own run_id", "complete_the_capture"))
+    if trace.evidence.run_id in gate.runs or (gate.captures and _capture(trace) in gate.captures):
         reason = "the limits were taken from this very run"
         found.append((reason, "calibrate_on_healthy_runs"))
     if tokens < gate.min_tokens:
@@ -564,7 +589,9 @@ def check(
     about a job with it, so options are compared with job_options where the context holds both.
     """
     # That run may well be one of those the limits come from.
-    earlier = None if before is None else _compare(before, gate and replace(gate, runs=()))
+    earlier = (
+        None if before is None else _compare(before, gate and replace(gate, runs=(), captures=()))
+    )
     result = _compare(trace, gate, prefill, prefill_again, actor_again, earlier)
     differs, metrics = job_differs(trace), dict(result.metrics)
     if earlier and metrics and earlier.metrics:
@@ -782,11 +809,16 @@ def calibrate(
     environments = {run.evidence.environment for run in runs}
     if len(environments) != 1 or None in environments:
         raise ValueError("healthy runs need one recorded environment, the same for all")
+    if not math.isfinite(margin) or margin < 1:
+        raise ValueError("the calibration margin must be finite and at least one")
     wide = Gate(1e300, 0.999, ratio, min_tokens, min_prompts)
     results = [check(run, gate=wide) for run in runs]
     for result in results:
         if not result.ok:
             raise ValueError(f"cannot calibrate on this run:\n{result}")
+    ids = [run.evidence.run_id for run in runs if run.evidence.run_id]
+    if len(ids) != len(runs):
+        raise ValueError("every calibration run needs its own run_id")
     wholes = [result.metrics["all tokens"] for result in results]
     declared = ("bucket ", "prefix ")
     parts = [x for r in results for name, x in r.metrics.items() if name.startswith(declared)]
@@ -803,6 +835,7 @@ def calibrate(
         max_gap=max(2 * margin * max(stats.largest for stats in wholes), 2 * math.log(ratio)),
         environment=environments.pop(),
         source=f"{len(runs)} healthy runs, {tokens} tokens",
-        runs=tuple(sorted(filter(None, (run.evidence.run_id for run in runs)))),
+        runs=tuple(sorted(ids)),
+        captures=tuple(sorted(map(_capture, runs))),
         longest=max(run.longest for run in runs),
     )

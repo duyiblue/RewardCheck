@@ -856,7 +856,11 @@ def test_a_token_drawn_with_other_odds_than_recorded_is_a_defect(tmp_path):
 
 def test_limits_come_from_healthy_runs_of_one_environment(tmp_path):
     here = replace(EVIDENCE, environment="cpu bf16")
-    healthy = [trace(*scores(seed=s), evidence=here) for s in range(3)]
+
+    def sample(seed, noise=0.01):
+        return trace(*scores(seed=seed, noise=noise), evidence=replace(here, run_id=str(seed)))
+
+    healthy = [sample(s) for s in range(3)]
 
     def worst(runs, measure):  # short and long prefixes count as parts of a run
         scopes = [parity.check(run, gate=GATE).metrics.items() for run in runs]
@@ -868,13 +872,13 @@ def test_limits_come_from_healthy_runs_of_one_environment(tmp_path):
     assert gate.max_p99 == pytest.approx(1.5 * worst(healthy, "p99"))
     assert gate.max_tail_rate == pytest.approx(3 / least)  # no gap that large was seen
     assert gate.max_gap == pytest.approx(math.log(4)) and gate.environment == "cpu bf16"
-    assert (gate.min_tokens, gate.min_prompts, gate.runs) == (256, 8, ())
+    assert (gate.min_tokens, gate.min_prompts, gate.runs) == (256, 8, ("0", "1", "2"))
     assert gate.longest == max(row.prompt + len(row.mask) for run in healthy for row in run.rows)
-    assert all(parity.check(trace(*scores(seed=s), evidence=here), gate=gate).ok for s in range(9))
+    assert all(parity.check(sample(s), gate=gate).ok for s in range(3, 9))
     gate.save(tmp_path / "healthy.json")
     assert parity.Gate.load(tmp_path / "healthy.json") == gate
 
-    rough = [trace(*scores(seed=s, noise=0.1), evidence=here) for s in range(3)]
+    rough = [sample(s, 0.1) for s in range(3)]
     gate = parity.calibrate(rough, margin=2, min_prompts=3)
     assert gate.max_p99 == pytest.approx(2 * worst(rough, "p99")) and gate.min_prompts == 3
     assert gate.max_tail_rate == pytest.approx(2 * worst(rough, "tail_rate") + 3 / least)
@@ -891,12 +895,24 @@ def test_limits_do_not_judge_the_runs_they_come_from():
     def run(seed, **change):
         return trace(*scores(seed=seed), evidence=replace(EVIDENCE, environment="x", **change))
 
-    gate = parity.calibrate([run(0, run_id="b"), run(1, run_id="a"), run(2)])
+    for repeated in (
+        [run(0)] * 3,
+        [run(0, run_id="b"), run(1)],
+        [run(0, run_id="a"), run(1, run_id="a")],
+        [run(0, run_id="a"), run(0, run_id="b")],
+    ):
+        with pytest.raises(ValueError, match="run"):
+            parity.calibrate(repeated)
+    gate = parity.calibrate([run(0, run_id="b"), run(1, run_id="a")])
     assert gate.runs == ("a", "b")
     result = parity.check(run(0, run_id="b"), gate=gate)
     assert (result.status, result.next_probe) == ("UNKNOWN", "calibrate_on_healthy_runs")
     assert "taken from this very run" in str(result)
-    assert parity.check(run(0, run_id="c"), gate=gate).ok and parity.check(run(3), gate=gate).ok
+    renamed = run(0, run_id="c")
+    assert parity.check(replace(renamed, rows=renamed.rows[::-1]), gate=gate).status == "UNKNOWN"
+    assert parity.check(run(3), gate=gate).status == "UNKNOWN"
+    assert parity.check(run(3, run_id="b"), gate=gate).status == "UNKNOWN"
+    assert parity.check(run(3, run_id="c"), gate=gate).ok
 
 
 def test_limits_taken_at_short_lengths_are_said_to_be():
@@ -941,7 +957,7 @@ def test_every_response_names_its_first_and_its_largest_gap():
 
 
 def test_a_bucket_may_have_any_name():
-    """Limits taken from three runs have to accept those runs."""
+    """A bucket name does not change calibration or held-out measurements."""
 
     def run(seed, name):
         rng = random.Random(seed)
@@ -949,14 +965,14 @@ def test_a_bucket_may_have_any_name():
         for i in range(3):  # long prompts are noisier here
             c[i] = [min(0.0, x + rng.gauss(0, 0.1)) for x in a[i]]
         buckets = dict.fromkeys(range(3), name)
-        evidence = replace(EVIDENCE, environment="gpu")
+        evidence = replace(EVIDENCE, environment="gpu", run_id=str(seed))
         return trace(a, c, ids, prompts, buckets=buckets, evidence=evidence)
 
     for name in ("over 4k", "over 4k tokens", "all tokens"):
         runs = [run(seed, name) for seed in range(3)]
         gate = parity.calibrate(runs)
-        for case in runs:
-            result = parity.check(case, gate=gate)
+        for seed in range(3, 6):
+            result = parity.check(run(seed, name), gate=gate)
             assert result.ok and result.metrics[f"bucket {name}"].tokens > 300, result
 
 
