@@ -809,6 +809,80 @@ def test_one_repeat_gap_can_rule_out_r3_before_the_trials(limits):
     assert not parity.plan(case, result, max_peak_gib=75).recipe
 
 
+@pytest.mark.parametrize("defect", ["parity_p99", "parity_stretch"])
+def test_local_repeat_failures_already_on_file_rule_out_r3(defect):
+    case = moe()
+    if defect == "parity_p99":
+        # One outlier in a declared 64-token bucket, well under 1% of the whole batch.
+        rows = tuple(replace(r, bucket="one" if i == 0 else "two") for i, r in enumerate(case.rows))
+        case, shifted = replace(case, rows=rows), range(1)
+    else:
+        a, c, ids, prompts = scores(responses=16, tokens=160)
+        rows = trace(*mismatch(a, c, every=20), ids, prompts).rows
+        case, shifted = replace(case, rows=rows), range(4, 12)
+    again = {r.key: list(r.actor) for r in rows}
+    for t in shifted:
+        again["0"][t] -= 0.8
+    direct = replace(
+        case, rows=tuple(replace(r, rollout=r.actor, actor=tuple(again[r.key])) for r in rows)
+    )
+    assert parity.check(direct, gate=GATE).findings[0].check == defect
+    assert make(case).recipe
+    result = parity.check(case, gate=GATE, actor_again=again)
+    assert result.metrics["C/C"].p99 == 0
+    assert not parity.plan(case, result).recipe
+    assert any(defect in f.reason for f in result.findings if f.check == "parity_repeat")
+
+
+def test_a_partial_repeat_in_a_small_bucket_can_veto_the_control():
+    case = moe()
+    rows = tuple(
+        replace(r, bucket="one" if i in (1, 2) else "two") for i, r in enumerate(case.rows)
+    )
+    case = replace(case, rows=rows)
+    again = {r.key: list(r.actor) for r in rows if r.key != "2"}
+    assert len(again["1"]) < GATE.min_tokens
+    assert parity.plan(case, parity.check(case, gate=GATE, actor_again=again)).recipe
+    again["1"][0] -= 0.8
+    result = parity.check(case, gate=GATE, actor_again=again)
+    assert result.metrics["C/C"].p99 == 0
+    assert not parity.plan(case, result).recipe
+
+
+def test_a_fixed_trial_cannot_drop_the_cases_buckets():
+    case = moe()
+    rows = tuple(replace(r, bucket="one" if i == 0 else "two") for i, r in enumerate(case.rows))
+    todo = make(replace(case, rows=rows), max_peak_gib=75)
+    cluster = Cluster()
+    decision = parity.verify(todo, runner=cluster, budget_gpu_minutes=60)
+    assert cluster.asked[-1] == "r3_control"
+    assert decision.label == "KEEP_ORIGINAL" and "bucket" in str(decision)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_both_prefills_must_agree_with_the_record_even_on_overlapping_samples(swap):
+    case = moe()
+
+    def shifted(delta):
+        return {
+            row.key: [
+                (a - delta if i < 4 and t == 0 else a, token)
+                for t, (a, token) in enumerate(zip(row.rollout, row.tokens, strict=True))
+            ]
+            for i, row in enumerate(case.rows)
+        }
+
+    first, second = shifted(0.4), shifted(0.8)
+    if swap:
+        first, second = second, first
+    result = parity.check(case, gate=GATE, prefill=first, prefill_again=second)
+    assert result.metrics["B/B"].largest == pytest.approx(0.4)
+    assert not parity.plan(case, result).recipe
+    healthy = replace(case, rows=tuple(replace(row, actor=row.rollout) for row in case.rows))
+    result = parity.check(healthy, gate=GATE, prefill=first, prefill_again=second)
+    assert (result.status, result.next_probe) == ("FAIL", "fix_prefill_scoring")
+
+
 def test_a_plan_is_verified_and_exported(tmp_path):
     todo = make(moe(), max_peak_gib=75)
     decision = parity.verify(todo, runner=Cluster(), budget_gpu_minutes=60)
@@ -1190,17 +1264,29 @@ def test_steps_that_measured_too_little_are_named(tmp_path):
 @pytest.mark.parametrize(
     "step", ["r3_control", "r3_rollback", "holdout_short_original", "holdout_long_original"]
 )
-def test_a_broken_repeat_cannot_certify_an_original_even_with_the_same_probe(step, tmp_path):
+@pytest.mark.parametrize("defect", ["parity_value", "parity_slice"])
+def test_a_broken_repeat_cannot_certify_an_original_even_with_the_same_probe(
+    step, defect, tmp_path
+):
     cluster = Cluster()
     answer = cluster.answers[step]
     case = answer["trace"]
-    answer["actor_again"] = {r.key: [2.0] * len(r.mask) for r in case.rows}
+    if defect == "parity_value":
+        answer["actor_again"] = {r.key: [2.0] * len(r.mask) for r in case.rows}
+    else:
+        # Only four of ~480 scores move much, all at the start of a response.
+        answer["actor_again"] = {
+            row.key: [c - (0.8 if i < 4 and t == 0 else 0.0001) for t, c in enumerate(row.actor)]
+            for i, row in enumerate(case.rows)
+        }
+        whole = parity.check(case, gate=GATE, actor_again=answer["actor_again"]).metrics["C/C"]
+        assert whole.p99 < GATE.max_p99 and whole.tail_rate < GATE.max_tail_rate
     decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
     assert (decision.status, decision.label, decision.recipe) == ("UNKNOWN", "KEEP_ORIGINAL", ())
     assert cluster.asked[-1] == step
     trial = next(t for t in decision.trials if t["step"] == step)
     assert trial["next_probe"] == parity.check(case, gate=GATE).next_probe
-    assert any(f["check"] == "parity_value" for f in trial["findings"])
+    assert any(f["check"] == defect or defect in f["reason"] for f in trial["findings"])
     for name in ("recipe.patch", "replay.json"):
         (tmp_path / name).write_text("old")
     assert {f.name for f in decision.export(tmp_path).iterdir()} == {"report.json", "trials.jsonl"}

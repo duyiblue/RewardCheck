@@ -47,14 +47,11 @@ def _unlike(ours: Trace, theirs: Trace, *free: str) -> list[str]:
         if None in (one.tokens, two.tokens, one.context, two.context):
             found.append(f"{place(one.key)} is missing the prompt or response token IDs")
             continue
-        if (one.mask, one.tokens, one.context, one.prompt) != (
-            two.mask,
-            two.tokens,
-            two.context,
-            two.prompt,
-        ):
+        if (one.mask, one.tokens, one.context) != (two.mask, two.tokens, two.context):
             found.append(f"{place(one.key)} has other tokens or another mask")
             continue
+        if (one.prompt, one.bucket) != (two.prompt, two.bucket):
+            found.append(f"{place(one.key)} has another prompt length or bucket")
         scores = zip(one.rollout, two.rollout, one.mask, strict=True)
         if any(kept and x != y for x, y, kept in scores):
             found.append(f"{place(one.key)} has other engine scores")

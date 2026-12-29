@@ -436,7 +436,12 @@ def again(
     wrong = [(finding, PREFILL) for finding in (*one, *two)]
     wrong += [(finding, "collect_frozen_recompute") for finding in three]
     any_b = b2 | b  # the second prefill may cover other responses than the first
-    return {"A/B": (a, any_b), "B/C": (any_b, c), "B/B": (b, b2), "C/C": (c, c2)}, wrong
+    pairs = {"A/B": (a, any_b), "B/C": (any_b, c), "B/B": (b, b2), "C/C": (c, c2)}
+    # The union can hide a local contradiction in either prefill.
+    for name, scores in (("A/B1", b), ("A/B2", b2)):
+        if scores and scores != any_b:
+            pairs[name] = (a, scores)
+    return pairs, wrong
 
 
 def triage(

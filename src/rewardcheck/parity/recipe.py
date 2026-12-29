@@ -231,14 +231,7 @@ def _seal(data: Mapping[str, Any]) -> str:
 
 
 # A control can fail the numerical limits. A broken measurement cannot be a baseline.
-_NUMERICAL = {
-    "parity_gap",
-    "parity_p99",
-    "parity_tail",
-    "parity_slice",
-    "parity_stretch",
-    "parity_token",
-}
+_NUMERICAL = {f"parity_{k}" for k in ("gap", "p99", "tail", "slice", "stretch", "token")}
 
 
 def control_problem(run: Trace, result: Result, gate: Gate) -> str:
@@ -252,14 +245,6 @@ def control_problem(run: Trace, result: Result, gate: Gate) -> str:
     for finding in result.findings:
         if finding.status != "FAIL" or finding.check not in _NUMERICAL:
             return finding.reason or finding.check
-    # Triage looks at failing A/C tokens. A control must also be stable on the other tokens.
-    for pair in ("A/B", "B/B", "C/C"):
-        if (scores := result.metrics.get(pair)) and (
-            scores.p99 > gate.max_p99
-            or scores.tail_rate > gate.max_tail_rate
-            or (gate.max_gap is not None and scores.largest > gate.max_gap)
-        ):
-            return f"{pair} exceeds the limits on repeat scores"
     # A numerical failure alone needs fewer checks than a comparison of two runs.
     if missing := too_few(run.rows, gate):
         return missing

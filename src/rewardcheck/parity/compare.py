@@ -184,6 +184,15 @@ def _slices(rows: Sequence[Row], spots: Sequence[Spot]) -> dict[str, list[int]]:
     return {name: group for name, group in (groups | buckets).items() if group}
 
 
+def _measure(
+    rows: Sequence[Row], spots: Sequence[Spot], gaps: Sequence[float], tail: float
+) -> tuple[dict[str, list[int]], dict[str, Stats]]:
+    groups = _slices(rows, spots)
+    metrics = {"all tokens": _stats(gaps, tail)}
+    metrics |= {name: _stats([gaps[n] for n in group], tail) for name, group in groups.items()}
+    return groups, metrics
+
+
 def _densest(flags: Sequence[bool], weight: int) -> tuple[int, int, int]:
     """Start, end and hits of the stretch where weight * hits exceeds the misses the most."""
     best, score, top, start = (0, 0), 0, 0, 0
@@ -451,10 +460,9 @@ def _judge(
     findings: list[Finding] = []
     large: set[int] = set()  # tokens to search for large gaps and for small ones
     small: set[int] = set()
+    # _shortfall checks minimum sizes on the original run. Even partial repeats can veto it.
     scopes = {"all tokens": range(len(gaps))} | {
-        name: group
-        for name, group in groups.items()
-        if name.startswith("bucket ") and len(group) >= gate.min_tokens
+        name: group for name, group in groups.items() if name.startswith("bucket ")
     }
     for name, scope in scopes.items():
         stats, spot = metrics[name], "" if name == "all tokens" else name
@@ -535,6 +543,17 @@ def _judge(
     return _Verdict([*findings, *(finding for _, finding in details)], first, hits, limit)
 
 
+def _repeat_rows(trace: Trace, x: Scores, y: Scores) -> tuple[Row, ...]:
+    """Project two measurements onto the tokens they both cover, in response order."""
+    rows = []
+    for i, row in enumerate(trace.rows):
+        mask = tuple((i, t) in x and (i, t) in y for t in range(len(row.mask)))
+        a, c = (tuple(z[i, t] if m else 0.0 for t, m in enumerate(mask)) for z in (x, y))
+        bucket = row.bucket if any(mask) else ""  # later scores may leave samples out
+        rows.append(replace(row, rollout=a, actor=c, mask=mask, bucket=bucket, processed=None))
+    return tuple(rows)
+
+
 def _second_opinion(
     trace: Trace, pairs: Mapping[str, tuple[Scores, Scores]], gate: Gate | None
 ) -> list[tuple[Finding, str]]:
@@ -543,38 +562,35 @@ def _second_opinion(
     # Broken promises about C are reported already and say nothing about B.
     matched = trace.evidence.inputs_matched or None
     evidence = replace(trace.evidence, synchronous=None, inputs_matched=matched)
+    unstable = False  # Test B/B first so neither prefill settles a dispute when they disagree.
     for name, text, probe in (
-        ("A/B", "the engine's prefill B contradicts its own record A", PREFILL),
         ("B/B", "the engine does not repeat its own prefill", "stabilize_engine_then_repeat"),
+        ("A/B", "the engine's prefill B contradicts its own record A", PREFILL),
+        ("A/B1", "the first prefill contradicts A", PREFILL),
+        ("A/B2", "the second prefill contradicts A", PREFILL),
         ("C/C", "the trainer does not repeat its own pass", "stabilize_trainer_then_repeat"),
     ):
-        rows, (x, y) = [], pairs[name]
+        x, y = pairs.get(name, ({}, {}))
         if not x.keys() & y.keys():
             continue
-        for i, row in enumerate(trace.rows):
-            at = [(i, t) for t in range(len(row.mask))]
-            mask = tuple(spot in x and spot in y for spot in at)
-            scored = list(zip(at, mask, strict=True))
-            ours, theirs = (tuple(z[s] if own else 0.0 for s, own in scored) for z in (x, y))
-            bucket = row.bucket if any(mask) else ""  # later scores may leave samples out
-            rows.append(
-                replace(row, rollout=ours, actor=theirs, mask=mask, bucket=bucket, processed=None)
-            )
+        rows = _repeat_rows(trace, x, y)
         # A few later scores cannot fail a run, but they can keep it from passing.
         face = gate and replace(gate, min_tokens=1, min_prompts=1)
-        result = _compare(replace(trace, rows=tuple(rows), evidence=evidence), face)
+        result = _compare(replace(trace, rows=rows, evidence=evidence), face)
         if result.status != "FAIL" and not any(f.check == "parity_mean" for f in result.findings):
             continue
         whole = result.metrics["all tokens"]
         reason = f"{text}: p99 {whole.p99:.3g}, largest {whole.largest:.3g} at {result.worst}"
         broken = next(f.reason for f in result.findings if f.status == result.status)
-        if lead := result.note if result.first else broken:
-            reason += f"; {lead}".replace("trainer", "prefill") if name == "A/B" else ""
+        prefill = name.startswith("A/")
+        if prefill and (lead := result.note if result.first else broken):
+            reason += f"; {lead}".replace("trainer", "prefill")
         few = gate is not None and whole.tokens < gate.min_tokens
         reason += f", on {whole.tokens} tokens only" if few else ""
         where = next((place(key, t) for key, t in result.first.items()), result.worst)
-        status = "FAIL" if name == "A/B" and not few and result.status == "FAIL" else "UNKNOWN"
-        check_name = "parity_prefill" if name == "A/B" else "parity_repeat"
+        unstable |= name == "B/B"
+        status = result.status if prefill and not (unstable or few) else "UNKNOWN"
+        check_name = "parity_prefill" if prefill else "parity_repeat"
         found.append((Finding(status, check_name, where, reason=reason), probe))
     return found
 
@@ -724,9 +740,7 @@ def _compare(
         return Result(tuple(findings), scope, "", "", probe, early, gate=gate)
 
     tail = math.log(2) if gate is None else gate.tail
-    groups = _slices(rows, spots)
-    metrics = {"all tokens": _stats(gaps, tail)}
-    metrics |= {name: _stats([gaps[n] for n in group], tail) for name, group in groups.items()}
+    groups, metrics = _measure(rows, spots, gaps, tail)
     whole = metrics["all tokens"]
     top = max(range(len(gaps)), key=lambda n: abs(gaps[n]))
     worst = place(rows[spots[top][0]].key, spots[top][1])
@@ -819,9 +833,23 @@ def _compare(
     past = [spots[n] for n in wide]
     probe, sided, extra = triage(rows, past, level, pairs)
     findings += [*verdict.findings, *extra]
+    # Triage only looks at failing A/C tokens. An R3 control must repeat everywhere.
     for name, (one, two) in pairs.items():
-        if shared := one.keys() & two.keys():
-            metrics[name] = _stats((two[spot] - one[spot] for spot in shared), tail)
+        if not (shared := sorted(one.keys() & two.keys())):
+            continue
+        delta = [two[spot] - one[spot] for spot in shared]
+        if name == "B/C" or extra:  # expected disagreement, or instability already established
+            metrics[name] = _stats(delta, tail)
+            continue
+        repeat = _repeat_rows(trace, one, two)
+        slices, stats = _measure(repeat, shared, delta, tail)
+        metrics[name] = stats["all tokens"]
+        if faults := _judge(repeat, shared, delta, slices, stats, gate).findings:
+            fault = faults[0]
+            why = f"{name} exceeds the limits on repeat scores, {fault.check} at "
+            why += f"{fault.position or 'all tokens'}: {fault.reason}"
+            kind = "parity_prefill" if name.startswith("A/") else "parity_repeat"
+            findings.append(Finding("UNKNOWN", kind, fault.position, reason=why))
     lead, direct = (astray, ALIGN) if astray else signature(rows, spots, hits)
     if cause == RAW and direct in (RAW, INVALID):
         # A filter bends the scores much like a temperature, and scores 0 where one token is left.

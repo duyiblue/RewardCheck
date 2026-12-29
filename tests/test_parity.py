@@ -704,8 +704,9 @@ def test_a_side_that_does_not_repeat_itself_cannot_pass():
     result = check(a, c, ids, prompts, actor_again=drift)
     assert (result.status, result.next_probe) == ("UNKNOWN", "stabilize_trainer_then_repeat")
     moved = {key: [(x - 0.8, t) for x, t in row] for key, row in b.items()}
-    result = check(a, c, ids, prompts, prefill=b, prefill_again=moved)
-    assert (result.status, result.next_probe) == ("UNKNOWN", "stabilize_engine_then_repeat")
+    for first, second in ((b, moved), (moved, b)):
+        result = check(a, c, ids, prompts, prefill=first, prefill_again=second)
+        assert (result.status, result.next_probe) == ("UNKNOWN", "stabilize_engine_then_repeat")
     for unfit in ({"ghost": calm["0"]}, {"0": calm["0"][:-1]}, {"0": [None, *calm["0"][1:]]}):
         result = check(a, c, ids, prompts, actor_again=unfit)
         assert (result.status, result.next_probe) == ("UNKNOWN", "collect_frozen_recompute")
