@@ -162,6 +162,22 @@ def alike(x: str | None, y: str | None) -> bool:
     return x == y
 
 
+def job_differs(trace: Trace) -> tuple[str, ...]:
+    """The options this run had where the job it stands for has others, the job's own first."""
+    if isinstance(count := trace.context.get("job_differs"), int) and count > 0:
+        return (f"{count} other option{'s' * (count > 1)}, which this shared copy does not name",)
+    own, job = (
+        by_name(effective(effective(trace.context.get(name)), START))
+        for name in ("options", "job_options")
+    )
+    names = sorted(own | job, key=lambda name: (name not in job, name not in own, name))
+    return tuple(
+        f"{name}={own.get(name, 'unset') or 'set'} instead of {job.get(name, 'unset') or 'set'}"
+        for name in names
+        if job and not alike(own.get(name), job.get(name))
+    )
+
+
 def _end(mask: Sequence[Any]) -> int:
     """Where the last generated token ends. What follows is padding or an observation."""
     return max((t + 1 for t, kept in enumerate(mask) if kept), default=0)

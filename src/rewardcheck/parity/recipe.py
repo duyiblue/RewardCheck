@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from .capture import Trace, alike, by_name, effective, layers_of, setting
 from .compare import Gate, Result, _left_out, check, too_few
-from .storage import LATER, _manifest, load, rescored
+from .storage import LATER, _digest, _measurements, _trace_id, load, rescored
 from .triage import CROSS, NO_PREFILL, copied
 
 FORMAT = "rewardcheck.plan/2"
@@ -145,10 +145,17 @@ class Plan:
 
     def save(self, path: str | Path, case: str | Path, *, before: str | Path | None = None) -> None:
         """Write the worklist and bind the saved case and optional pre-update capture to it."""
-        if before is None and "before the update" in self.result.metrics:
+
+        def saved(source: str | Path) -> tuple[str, str]:
+            home = Path(source)
+            return _measurements(load(home), rescored(home if home.is_dir() else home.parent))
+
+        if saved(case) != self.result._inputs:
+            raise ValueError("the saved case differs from the measurements used by check")
+        if before is None and self.result._before is not None:
             raise ValueError("pass before= with the pre-update capture used by check")
-        if _trace_id(self.case) != _trace_id(load(case)):
-            raise ValueError("the saved case differs from the one used for this plan")
+        if before is not None and saved(before) != self.result._before:
+            raise ValueError("the pre-update measurements differ from those used by check")
         data: dict[str, Any] = {
             "format": FORMAT,
             "case": os.path.relpath(case, Path(path).parent),
@@ -187,15 +194,6 @@ def check_saved(case: Trace, path: Path, gate: Gate | None, before: Path | None)
         return check(case, gate=gate, **later)
     prior = rescored(before if before.is_dir() else before.parent)
     return check(case, gate=gate, before=load(before), before_later=prior, **later)
-
-
-def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-
-
-def _trace_id(case: Trace) -> str:
-    # Saving renames the samples. Compare the normalized manifest and the token sequences.
-    return _digest([_manifest(case, case.context, {}), [(r.context, r.tokens) for r in case.rows]])
 
 
 def _files(case: Path) -> dict[str, str]:
@@ -313,6 +311,8 @@ def plan(
         raise ValueError(f"unknown steps: {', '.join(sorted(unknown))}")
     if result.gate is None:
         raise ValueError("a plan needs the limits the case was judged with")
+    if _trace_id(case) != result._inputs[0]:
+        raise ValueError("the case differs from the one used by check")
     check_limits(buckets, min_throughput, max_peak_gib)
     todo = Plan(
         case, result, result.gate, allow=allowed,

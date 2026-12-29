@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from ..report import Finding, Report
-from .capture import FROZEN, START, Evidence, Row, Trace, alike, by_name, effective, place
+from .capture import FROZEN, Evidence, Row, Trace, job_differs, place
+from .storage import _measurements
 from .triage import (
     ALIGN,
     CHANCE,
@@ -120,6 +121,10 @@ class Result(Report):
     job_differs: tuple[str, ...] = ()  # options of the job that this run did not have
     responses: Mapping[str, Mapping[str, float | None]] = field(default_factory=dict)
     sampling: str = "UNKNOWN"  # agreement with recorded post-sampling scores on active tokens
+
+    # Private check-time identities, excluded from public reports and verdict comparisons.
+    _inputs: tuple[str, str] = field(default=("", ""), compare=False, repr=False)
+    _before: tuple[str, str] | None = field(default=None, compare=False, repr=False)
 
     @property
     def coverage(self) -> dict[str, str]:
@@ -574,22 +579,6 @@ def _second_opinion(
     return found
 
 
-def job_differs(trace: Trace) -> tuple[str, ...]:
-    """The options this run had where the job it stands for has others, the job's own first."""
-    if isinstance(count := trace.context.get("job_differs"), int) and count > 0:
-        return (f"{count} other option{'s' * (count > 1)}, which this shared copy does not name",)
-    own, job = (
-        by_name(effective(effective(trace.context.get(name)), START))
-        for name in ("options", "job_options")
-    )
-    names = sorted(own | job, key=lambda name: (name not in job, name not in own, name))
-    return tuple(
-        f"{name}={own.get(name, 'unset') or 'set'} instead of {job.get(name, 'unset') or 'set'}"
-        for name in names
-        if job and not alike(own.get(name), job.get(name))
-    )
-
-
 def untested(differs: Sequence[str]) -> str:
     """What a run with other options than the job cannot speak for."""
     if not differs:
@@ -627,6 +616,7 @@ def check(
     if before is not None:
         face = gate and replace(gate, runs=(), captures=())
         earlier = _compare(before, face, **(before_later or {}))
+    later = {"prefill": prefill, "prefill_again": prefill_again, "actor_again": actor_again}
     result = _compare(trace, gate, prefill, prefill_again, actor_again, earlier)
     differs, metrics = job_differs(trace), dict(result.metrics)
     if earlier and metrics and earlier.metrics:
@@ -641,7 +631,8 @@ def check(
         result, note=_joined(result.note, prior, _longer(trace, gate), untested(differs), selected),
         metrics=metrics, evidence=trace.evidence, job_differs=differs,
         responses=_responses(trace, gate) if metrics else {},
-        sampling=_sampling(trace, result),
+        sampling=_sampling(trace, result), _inputs=_measurements(trace, later),
+        _before=_measurements(before, before_later or {}) if before is not None else None,
     )  # fmt: skip
 
 

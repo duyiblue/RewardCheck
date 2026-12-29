@@ -324,7 +324,9 @@ A layer without any recorded expert could be a dense one or a gap in the record.
 
 slime records the experts only while replay is on. Run it once with `--use-rollout-routing-replay --debug-rollout-only` to store them, then [train on that dump](#slime) without the option. That second run is the case to save, and `r3_control` repeats it.
 
-A plan inherits the pre-update case from `check --before`. To specify it directly, pass `plan --before runs/start` or `Plan.save(path, case, before="runs/start")`. Version 2 records paths relative to the plan and checks the manifest, token files, repeat scores, earlier case and limits for changes. After adding a measurement, or when migrating an old report or plan, rerun `check` and `plan`. Move the entire experiment together to preserve relative paths.
+A plan inherits the pre-update case from `check --before`. You can also specify `plan --before runs/start`. With the Python API, pass the earlier capture to `check(before=...)` and its saved path to `Plan.save(path, case, before="runs/start")`. The current case, the earlier case and all repeat measurements must match what `check` actually compared, even when a substitution would lead to identical steps.
+
+Version 2 records paths relative to the plan and checks the manifest, token files, repeat scores, earlier case and limits for changes. After adding a measurement, or when migrating an old report or plan, rerun `check` and `plan`. Move the entire experiment together to preserve relative paths.
 
 `plan.json` is a list for people to read. It names the samples and the options of each step and holds no commands. The limits in it are fixed before the first run. If the case or the file changes, `verify` refuses it, so plan again. **RewardCheck starts no process and the default budget is zero.**
 
