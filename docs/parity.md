@@ -129,9 +129,11 @@ The empirical mean of `exp(C - A)` is a diagnostic. Even for an independent trai
 Rounding differs between devices, engines and precisions. Take limits from runs you trust and fix them before you look for a fault.
 
 ```bash
-rewardcheck parity baseline runs/healthy1 runs/healthy2 runs/healthy3 --output healthy.json
+rewardcheck parity baseline runs/healthy1 runs/healthy2 runs/healthy3 --holdout runs/fresh --output healthy.json
 rewardcheck parity check runs/step17 --baseline healthy.json
 ```
+
+Use `--holdout` once per independent healthy case you want to test before saving. These cases and their repeat scores must pass with the fitted limits. They never widen the limits. An unsuccessful check leaves any existing baseline file untouched. The option is useful for catching a noisy environment before enabling a CI check.
 
 Use three or more healthy runs with different prompts, each about as large as the batches you will check. Record a distinct `run_id` for every baseline run and every held-out check, plus the same `environment` for all of them. Include device, dtype, model, engine version, parallelism and score mode. The baseline rejects repeated IDs and identical sets of active A/C score rows, even if renamed or reordered. These checks cannot prove independence. Hold out fresh jobs and measure alarm rates by prompt group and length, especially when errors cluster within responses. Rebuild old limits to enable duplicate detection. Without a history, set limits by hand with `parity.Gate` or `--max-p99` and `--max-tail-rate`, and `--min-prompts` for a batch with fewer than eight prompts. The report then calls them engineering limits. Without any limits you get the measurements and **UNKNOWN**.
 
@@ -267,7 +269,7 @@ The command line reads the same data from `prefill.json`, `prefill_again.json` a
 | `compare_input_ids`, `fix_first_input_divergence` | Compare the token IDs both sides read. The report names the first one that differs. |
 | `collect_frozen_recompute` | Score the tokens again with the old weights, without a copy and before an update. |
 | `record_weight_revisions`, `resync_same_revision_and_rescore` | Stamp both sides with a weight version. If they differ, send the weights again and repeat. For a job that agreed before its first update, pass that capture with `--before runs/step0`. |
-| `recapture_raw_scores_at_temperature_1` | A temperature, a filter or a penalty acted on one side or on the drawing alone. Record raw scores at temperature 1 or declare the shared transform. |
+| `recapture_raw_scores_at_temperature_1` | Check for a temperature, a filter, a penalty or selection after sampling. Record raw scores at temperature 1 or declare the shared transform. |
 | `calibrate_on_healthy_runs`, `collect_more_responses` | The limits do not cover this case yet, or it holds too few tokens or prompts. |
 | `complete_the_capture`, `fix_invalid_scores` | Scores are missing, not finite or placeholders, or the mask hides tokens that would fail. |
 | `fix_token_or_row_alignment` | Scores belong to a neighboring token or another response. Look at offsets and the order of gathered rows. |

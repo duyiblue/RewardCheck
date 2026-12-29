@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from . import parity
-from .parity.compare import PROMPTS
+from .parity.compare import PROMPTS, _capture
 from .parity.demo import demo
 from .parity.recipe import KINDS, bind_inputs, bound_before, check_saved
 from .parity.storage import rescored
@@ -55,6 +55,13 @@ def _parser() -> argparse.ArgumentParser:
 
     healthy = add("baseline", "derive limits from healthy cases of one environment")
     healthy.add_argument("runs", type=Path, nargs="+")
+    healthy.add_argument(
+        "--holdout",
+        type=Path,
+        action="append",
+        default=[],
+        help="require a fresh healthy case to pass the fixed limits, repeatable",
+    )
     healthy.add_argument("--margin", type=float, default=1.5)
     healthy.add_argument("--min-prompts", type=int, default=PROMPTS, help=prompts)
     healthy.add_argument("--output", type=Path, default=Path("healthy.json"))
@@ -123,6 +130,20 @@ def _baseline(args: argparse.Namespace) -> int:
             report = parity.check(case, gate=face, **later)
             if not report.ok:
                 raise ValueError(f"cannot calibrate on this run with repeat scores:\n{report}")
+    tested: set[str | None] = set()
+    captures: set[str] = set()
+    for path in args.holdout:
+        case = parity.load(path)
+        report = check_saved(case, path, gate, None)
+        if not report.ok:
+            print(f"held-out case did not pass, baseline unchanged\n{report}")
+            return EXIT[report.status]
+        if case.evidence.run_id in tested or (stamp := _capture(case)) in captures:
+            raise ValueError("holdouts need distinct run IDs and score captures")
+        tested.add(case.evidence.run_id)
+        captures.add(stamp)
+    if tested:
+        print(f"{len(tested)} held-out cases passed")
     gate.save(args.output)
     print(f"{args.output}: p99 {gate.max_p99:.3g}, {gate.max_tail_rate:.2%} beyond x{gate.ratio:g}")
     return EXIT["PASS"]

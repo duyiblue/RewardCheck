@@ -341,3 +341,18 @@ def test_offline_demo_replays_a_real_sampling_mismatch(tmp_path, monkeypatch, ca
     assert all(prob in text for prob in ("0.04142%", "0.04140%", "0.00440%"))
     assert "recapture_raw_scores_at_temperature_1" in text
     assert not list(tmp_path.iterdir())
+
+
+def test_holdouts_validate_fixed_limits_and_cannot_help_fit_them(tmp_path, healthy):
+    target = tmp_path / "limits.json"
+    fit = [str(tmp_path / f"good{i}") for i in range(2)]
+    cmd = ["parity", "baseline", *fit, "--output", str(target), "--holdout"]
+    held = save(tmp_path / "held", seed=87)
+    assert main([*cmd, held]) == 0
+    assert parity.Gate.load(target) == parity.Gate.load(healthy)
+    original = target.read_bytes()
+    assert main([*cmd, fit[0]]) == 2
+    assert main([*cmd, save(tmp_path / "stale", seed=12, size=1.0)]) == 1
+    assert main([*cmd, held, "--holdout", save(tmp_path / "copy", seed=87)]) == 3
+    assert main([*cmd, held, "--holdout", held]) == 3
+    assert target.read_bytes() == original
