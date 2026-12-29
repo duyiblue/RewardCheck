@@ -38,6 +38,8 @@ def chance(hits: int, total: int, rate: float) -> float:
     """Upper bound on the odds of at least hits when each token is one with probability rate."""
     if rate >= 1 or hits <= rate * total:
         return 1.0
+    if rate == 0:  # a full-row match probability can underflow for long responses
+        return 0.0
     ways = math.lgamma(total + 1) - math.lgamma(hits + 1) - math.lgamma(total - hits + 1)
     exact = math.exp(ways + hits * math.log(rate) + (total - hits) * math.log1p(-rate))
     # Every later term is smaller by at least this factor, so a geometric series bounds the tail.

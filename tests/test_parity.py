@@ -456,9 +456,10 @@ def test_a_temperature_on_one_side_is_estimated(temperature):
     ids = [[7] * len(row) for row in a]
     raw = check(a, c, ids, prefill=b_of(c, ids))
     assert raw.next_probe == result.next_probe and "agrees with the trainer" in raw.note
-    # An engine that agrees with itself may hold other weights, so those come first.
+    # A and B can agree while only C used a temperature. Keep both clues.
     same = check(a, c, ids, prefill=b_of(a, ids))
-    assert same.next_probe == "check_weights_then_compare_layers_and_routing"
+    assert same.next_probe == result.next_probe
+    assert "temperature near" in same.note and "agrees with the engine" in same.note
 
 
 def test_scores_rounded_to_half_precision_are_named():
@@ -1333,3 +1334,37 @@ def test_scores_rounded_before_they_were_saved_are_named_after_a_pass():
     result = parity.check(trace(coarse, c, ids, prompts), gate=GATE)
     assert result.ok and "every score of the engine is a bfloat16 number" in result.note, result
     assert not parity.check(trace(a, c, ids, prompts), gate=GATE).note
+
+
+def test_one_copied_long_response_is_reported_without_probability_underflow():
+    rng = random.Random(1)
+    a = [[rng.uniform(-4, -1) for _ in range(128)] for _ in range(8)]
+    c = [[x + rng.gauss(0, 0.001) for x in row] for row in a]
+    assert check(a, c).ok
+    c[0] = a[0]
+    result = check(a, c)
+    assert result.status == "UNKNOWN" and "bit-identical" in str(result)
+
+
+def test_repeated_passes_do_not_inherit_sampling_scores():
+    a, c, ids, prompts = scores()
+    case = trace(a, c, ids, prompts, processed=a)
+    b = b_of(c, ids)
+    repeat = {r.key: r.actor for r in case.rows}
+    assert parity.check(case, gate=GATE, prefill=b, prefill_again=b, actor_again=repeat).ok
+    bad = replace(case.rows[0], processed=tuple(x - 0.1 for x in a[0]))
+    result = parity.check(replace(case, rows=(bad, *case.rows[1:])), gate=GATE, actor_again=repeat)
+    assert names(result) == {"parity_sampling"}
+
+
+def test_two_rejected_copies_of_one_token_are_not_padding():
+    a, c, ids, prompts = scores()
+    prompts[1] = prompts[0]
+    ids[1][0] = ids[0][0]
+    a[0][0] = a[1][0] = -0.004
+    c[0][0] = c[1][0] = -3.1
+    kept = [[int(i >= 2 or t != 0) for t in range(len(row))] for i, row in enumerate(a)]
+    limits = replace(GATE, max_gap=math.log(4))
+    assert check(a, c, ids, prompts, gate=limits).status == "FAIL"
+    hidden = check(a, c, ids, prompts, gate=limits, mask=kept)
+    assert hidden.status == "UNKNOWN" and "pass the mask from before" in str(hidden)

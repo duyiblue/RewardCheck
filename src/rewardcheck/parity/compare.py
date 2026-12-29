@@ -16,6 +16,7 @@ from .triage import (
     ALIGN,
     CHANCE,
     CLUSTER,
+    CROSS,
     INVALID,
     LEVELS,
     NO_PREFILL,
@@ -252,9 +253,12 @@ def _left_out(rows: Sequence[Row]) -> tuple[list[Finding], str, tuple[Row, ...]]
     filler = {a for a, n in times.items() if n > 1 and 2 * n >= len(hidden)}
     for (i, t, a, _), (*_, b, _), (j, u, c, _) in zip(hidden, hidden[1:], hidden[2:], strict=False):
         filler |= {a} if a == b == c and (i, t + 2) == (j, u) else set()
+    # Completions of the same prompt can share a rejected token and both scores.
+    # A repeated pair with a real discrepancy is not evidence of padding.
+    pairs = Counter((t, a, c) for _, t, a, c in hidden if is_score(c) and c != 0)
     spots: dict[int, dict[int, float]] = {}
     for i, t, a, c in hidden:
-        if a not in filler:
+        if a not in filler or (pairs[t, a, c] > 1 and abs(c - a) > LEVELS[0]):
             real = is_score(c) and (abs(c - a) < 0.01 or (c != 0 and fills[c] == 1))
             spots.setdefault(i, {})[t] = c if real else a - UNSCORED
     if not spots:
@@ -495,7 +499,9 @@ def _second_opinion(
             scored = list(zip(at, mask, strict=True))
             ours, theirs = (tuple(z[s] if own else 0.0 for s, own in scored) for z in (x, y))
             bucket = row.bucket if any(mask) else ""  # later scores may leave samples out
-            rows.append(replace(row, rollout=ours, actor=theirs, mask=mask, bucket=bucket))
+            rows.append(
+                replace(row, rollout=ours, actor=theirs, mask=mask, bucket=bucket, processed=None)
+            )
         # A few later scores cannot fail a run, but they can keep it from passing.
         face = gate and replace(gate, min_tokens=1, min_prompts=1)
         result = _compare(replace(trace, rows=tuple(rows), evidence=evidence), face)
@@ -744,7 +750,8 @@ def _compare(
     if cause == RAW and direct in (RAW, INVALID):
         # A filter bends the scores much like a temperature, and scores 0 where one token is left.
         lead, direct = "", RAW
-    shaped = probe == RECORD and RAW in (direct, cause)  # B is raw and A is not
+    # B locates the disagreement. A temperature fit is cheaper to check than model layers.
+    shaped = (probe == RECORD and RAW in (direct, cause)) or (probe == CROSS and direct == RAW)
     if shaped or direct == ALIGN or probe == NO_PREFILL:  # no further pass of the engine is needed
         probe = direct or cause or (RAW if trace.evidence.transform else probe)
     notes = [sided, lead]
