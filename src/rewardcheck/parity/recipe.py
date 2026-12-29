@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .capture import Trace, alike, by_name, effective, layers_of, setting
-from .compare import Gate, Result, check, too_few
+from .compare import Gate, Result, _left_out, check, too_few
 from .storage import load, rescored
-from .triage import CROSS, NO_PREFILL
+from .triage import CROSS, NO_PREFILL, copied
 
 FORMAT = "rewardcheck.plan/1"
 KINDS = ("prefill", "layer_diff", "r3")
@@ -174,6 +174,36 @@ def _seal(data: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest()[:16]
 
 
+# A control can fail the numerical limits. A broken measurement cannot be a baseline.
+_NUMERICAL = {
+    "parity_gap",
+    "parity_p99",
+    "parity_tail",
+    "parity_slice",
+    "parity_stretch",
+    "parity_token",
+}
+
+
+def control_problem(run: Trace, result: Result, gate: Gate) -> str:
+    """Why an apparent improvement over the control could be a measurement error."""
+    if not result.metrics or result.status not in ("PASS", "FAIL"):
+        return result.findings[0].reason or result.findings[0].check
+    if result.ok:
+        return ""
+    if result.next_probe not in (NO_PREFILL, CROSS):
+        return f"see to {result.next_probe} first"
+    for finding in result.findings:
+        if finding.status != "FAIL" or finding.check not in _NUMERICAL:
+            return finding.reason or finding.check
+    # A numerical failure alone needs fewer checks than a comparison of two runs.
+    if missing := too_few(run.rows, gate):
+        return missing
+    if not run.evidence.bitwise and (why := copied(run.rows)):
+        return why
+    return _left_out(run.rows)[1]
+
+
 def _objections(case: Trace, result: Result, todo: Plan, replay: Sequence[str]) -> list[str]:
     """Why replaying the experts is not worth a trial on this case."""
     if case.context.get("moe") is False:
@@ -195,13 +225,18 @@ def _objections(case: Trace, result: Result, todo: Plan, replay: Sequence[str]) 
         reason = f"the record holds experts in {filled} of {layers} layers. If the other {empty} "
         found.append(f"{reason}have none, save the case with dense_layers={empty}")
     # What the runs need for a pass and can only get from the case.
-    found += filter(None, [too_few(case.rows, todo.gate)])
     if case.evidence.environment is None:
         found.append("the capture does not say in which environment it ran")
     if any(row.context is None for row in case.rows):
         found.append("the capture does not hold its prompts, so no others can be shown to be new")
+    if any(row.tokens is None for row in case.rows):
+        found.append(
+            "the capture does not hold its response token IDs, so replay cannot be checked"
+        )
     if result.next_probe not in (CROSS, NO_PREFILL):
         found.append(f"the scores ask for {result.next_probe} first")
+    elif problem := control_problem(case, result, todo.gate):
+        found.append(problem)
     return found
 
 

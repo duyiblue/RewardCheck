@@ -205,15 +205,13 @@ def test_trials_that_differ_in_more_than_the_option_prove_nothing(name, edit, re
 def test_trials_must_score_the_same_responses():
     other = parity.evaluate_r3(**trio(replay=run("r2", "r3", seed=4)), gate=GATE)
     assert other.status == "UNKNOWN" and "other tokens" in str(other)
-    # Without the text the length of a prompt still tells two apart, a missing one tells nothing.
-    for change, status in ((1, "UNKNOWN"), (None, "PASS")):
+    # Even equal lengths and scores cannot stand in for the tokens that were scored.
+    for change in ({"tokens": None}, {"context": None}, {"tokens": None, "context": None}):
         shared = trio()
-        rows = [replace(row, tokens=None, context=None) for row in shared["replay"].rows]
-        rows[0] = replace(rows[0], prompt=change and rows[0].prompt + change)
-        shared["replay"] = replace(shared["replay"], rows=tuple(rows))
+        rows = tuple(replace(row, **change) for row in shared["replay"].rows)
+        shared["replay"] = replace(shared["replay"], rows=rows)
         report = parity.evaluate_r3(**shared, gate=GATE)
-        assert report.status == status, report
-        assert ("sample=0 has other tokens" in str(report)) == (status == "UNKNOWN")
+        assert report.status == "UNKNOWN" and "missing the prompt or response" in str(report)
     runs = trio()
     rows = runs["replay"].rows
     moved = (replace(rows[0], rollout=rows[0].actor), *rows[1:])
@@ -717,6 +715,90 @@ class Cluster:
         return answer
 
 
+@pytest.mark.parametrize("fault", ["input", "nan", "alignment", "masked", "copy", "source"])
+def test_a_broken_original_cannot_make_a_recipe_look_better(tmp_path, fault):
+    cluster = Cluster()
+    for bucket in ("short", "long"):
+        answer = cluster.answers[f"holdout_{bucket}_original"]
+        case = answer["trace"]
+        if fault == "input":
+            case = replace(case, evidence=replace(case.evidence, inputs_matched=False))
+        elif fault == "source":
+            case = replace(case, evidence=replace(case.evidence, source="bypass_copy"))
+        elif fault == "nan":
+            case = replace(
+                case,
+                rows=tuple(replace(row, actor=(math.nan, *row.actor[1:])) for row in case.rows),
+            )
+        elif fault == "alignment":
+            case = replace(
+                case,
+                rows=tuple(
+                    replace(row, actor=(row.rollout[0], *row.rollout[:-1])) for row in case.rows
+                ),
+            )
+        elif fault == "masked":
+            case = replace(
+                case, rows=tuple(replace(row, mask=(False, *row.mask[1:])) for row in case.rows)
+            )
+        else:
+            first, *rest = case.rows
+            case = replace(case, rows=(replace(first, actor=first.rollout), *rest))
+        result = parity.check(case, gate=GATE)
+        assert result.metrics and not result.ok
+        answer["trace"] = case
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+    assert "the original could not be judged" in str(decision)
+    assert not (decision.export(tmp_path) / "recipe.patch").exists()
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "r3_control",
+        "r3_replay",
+        "r3_rollback",
+        "holdout_long_recipe",
+        "holdout_short_original",
+        "after_update",
+    ],
+)
+@pytest.mark.parametrize("missing", ["tokens", "context"])
+def test_every_trial_capture_needs_both_parts_of_the_text(step, missing):
+    cluster = Cluster()
+    case = cluster.answers[step]["trace"]
+    first, *rest = case.rows
+    cluster.answers[step]["trace"] = replace(case, rows=(replace(first, **{missing: None}), *rest))
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL"), decision
+    assert "prompt or response token IDs" in str(decision)
+
+
+def test_an_explicit_zero_update_cannot_prove_a_training_step():
+    late = fresh("h5", "r3", 13, rollout_revision="18", actor_revision="18", updates=0)
+    decision = certify(after_update=late)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL")
+    assert "no optimizer step" in str(decision)
+
+
+def test_a_broken_prefill_is_not_saved_by_other_rows():
+    cluster = Cluster()
+    first = cluster.answers["prefill"]["prefill"]["0"]
+    first[0] = (math.nan, first[0][1])
+    decision = parity.verify(make(moe(), max_peak_gib=75), runner=cluster, budget_gpu_minutes=60)
+    assert (decision.status, decision.label) == ("UNKNOWN", "KEEP_ORIGINAL")
+    assert cluster.asked == ["prefill"]
+
+
+def test_unusable_prefill_already_on_disk_also_rules_out_r3():
+    case = moe()
+    near_a = Cluster().answers["prefill"]["prefill"]
+    near_a["0"][0] = (math.nan, near_a["0"][0][1])
+    result = parity.check(case, gate=GATE, prefill=near_a)
+    assert not parity.plan(case, result, max_peak_gib=75).recipe
+
+
 def test_a_plan_is_verified_and_exported(tmp_path):
     todo = make(moe(), max_peak_gib=75)
     decision = parity.verify(todo, runner=Cluster(), budget_gpu_minutes=60)
@@ -984,6 +1066,9 @@ def test_a_case_that_can_never_be_certified_is_not_put_to_trial():
     assert "does not say in which environment it ran" in note
     (note,) = why(without_prompts(moe()))
     assert "does not hold its prompts" in note
+    case = moe()
+    (note,) = why(replace(case, rows=tuple(replace(r, tokens=None) for r in case.rows)))
+    assert "does not hold its response token IDs" in note
 
 
 def test_new_prompts_may_need_other_data():
