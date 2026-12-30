@@ -71,7 +71,9 @@ assert (goal.paid, goal.eligible) == (1, 1)
 - `mean`, `mean_abs` and population `std` measure direction, size and variation.
   `abs_share` divides each sum of magnitudes by the sum across terms. It is undefined
   when all contributions are zero. `dominant` counts steps where the magnitude exceeds
-  that of all other terms combined. `peak_at` is a zero-based `(time, env)` pair.
+  that of all other terms combined. The comparison uses the exact recorded values
+  at that step. Ties and steps with a missing contribution have no winner.
+  `peak_at` is a zero-based `(time, env)` pair.
 - `active` counts steps with magnitude strictly above `epsilon`, zero by default.
   `active_mean_abs` and `active_peak` are undefined without an activation. Zero can
   mean a disabled term, no opportunity or a broken trigger. Check the raw signal and
@@ -84,7 +86,8 @@ assert (goal.paid, goal.eligible) == (1, 1)
   in each episode. If the simulator pays one step later, align the event flags first.
   A missing, reversed or extra payment fails. No opportunities leave the requested
   check UNKNOWN. If the term and total both lose a bonus, the independent event can
-  still catch it. Deriving flags from the bonus itself destroys that evidence.
+  still catch it. Record flags separately from both the term and the measured total.
+  Copying flags derived from either value cannot establish that the event occurred.
 
 ## Reconcile one stage at a time
 
@@ -107,9 +110,11 @@ The per-cell reference uses `math.fsum`. The tolerance for n terms uses
 `u = 2**-24` for float32 or `2**-53` for float64. Float32 also allows subnormal
 rounding. A nonzero contribution that would round to zero gives UNKNOWN. Choose
 `precision` for the actual accumulation. Keep FP32 reward records even under autocast.
-Casting a half-precision log back to float32 cannot recover lost bits. Finite FP16 and
-BF16 totals give UNKNOWN, while a NaN on a known valid step fails. Set `resolution` to
-the largest acceptable error in reward units, by default 0.001. A discrepancy beyond the
+Casting a half-precision log back to float32 cannot recover lost bits. A finite FP16
+or BF16 total or contribution makes the sum UNKNOWN. A half-precision contribution
+also leaves that term's payment UNKNOWN, since a small payment may have rounded to zero.
+Other payment rules still run. A NaN on a known valid step fails. Set `resolution`
+to the largest acceptable error in reward units, by default 0.001. A discrepancy beyond the
 bound fails. A match requiring a larger bound than the chosen resolution is UNKNOWN.
 `report.totals` and `report.tolerance` retain time-major grids with skipped cells set
 to `None`. Shared bugs in weights and cancelling errors can survive an exact match.
@@ -127,7 +132,9 @@ assert effect.ok, effect
 assert effect.metrics["success"].delta == ((1.0,), (1.0,))
 ```
 
-The calculation requires both the sum and GAE checks to pass. Keep the rollout, critic and
+The calculation requires both the sum and GAE checks to pass. If the reward and term
+share storage, the checker withholds removal estimates and still reports any GAE
+violations it can establish. Keep the rollout, critic and
 boundary flags fixed. At each valid step the change in raw advantage equals this step's
 contribution plus `gamma * gae_lambda` times the next visible change in that environment.
 An ending stops propagation. A forced zero target also removes the current contribution.
@@ -157,7 +164,9 @@ Use unique integers or a flat list of Python four-tuples. Freeze the actor input
 writing. Select a few fixed environments for consecutive steps and copy whole arrays to
 the host after capture. A shared mutable reference can lose the old frame before checking.
 Use `tensor.detach().clone()` for a tensor. The checker detects shared mutable rows and
-overlapping dense NumPy and Torch views, including shifted windows and lists of views.
+overlapping dense NumPy and Torch views across all fields, including shifted windows
+and lists of views. For NumPy object arrays, `array.copy()` still shares mutable rows.
+Copy each row independently or stack numeric rows into a dense array at capture time.
 Disjoint columns in the same allocation are allowed. An overlap anywhere in the supplied
 views can block a PASS, even if some rows are masked. A visible contradiction still fails.
 Copying both sides after the simulator overwrote a frame can erase all evidence of the bug.
@@ -207,7 +216,8 @@ cannot establish loss membership. Repeated weights are compared as a multiset pe
 If padding has zero weight but still increases the divisor, only a separate denominator
 check can detect that error. Omitted optional checks show `NOT_CHECKED` in `coverage`.
 Requesting a comparison with one side missing gives UNKNOWN. A nonfinite observed
-weight or divisor can still fail independently.
+weight or divisor can still fail independently, even if an invalid tolerance prevents
+a numerical comparison.
 
 Read the divisor from the reduction itself. For example, RSL-RL 6.1.0 averages the RND
 squared error across every embedding element. With 12 actions and four outputs per

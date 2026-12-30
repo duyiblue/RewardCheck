@@ -6,6 +6,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from rewardcheck import gae, sensitivity
+from rewardcheck.terms import check_arrays as check_terms
 
 
 def example(**replace):
@@ -213,6 +214,56 @@ def test_copying_for_removal_does_not_make_a_reused_total_independent():
     reward = [3, -2, 1, 1]
     report = example(rewards=reward, terms={"only": reward})
     assert report.status == "UNKNOWN" and not report.metrics
+
+
+@pytest.mark.sb3
+@pytest.mark.parametrize("where", ["terms", "rewards", "values", "advantages", "dones"])
+def test_vectors_nested_in_an_object_array_use_one_layout_throughout(where):
+    import numpy as np
+
+    rows = [[2, 3], [1, 4]]
+    inputs = {
+        "terms": {"bonus": [r[:] for r in rows]}, "rewards": rows, "values": [[0, 0], [0, 0]],
+        "advantages": rows, "dones": [[1, 1], [1, 1]], "gamma": 1, "gae_lambda": 1,
+    }  # fmt: skip
+    vectors = np.empty(2, dtype=object)
+    vectors[:] = [np.array(r) for r in (rows if where == "terms" else inputs[where])]
+    inputs[where] = {"bonus": vectors} if where == "terms" else vectors
+    good = sensitivity.check_arrays(**inputs)
+    assert good.ok and good.metrics["bonus"].delta == ((2, 3), (1, 4))
+    vectors[1] = np.array([1])
+    bad = sensitivity.check_arrays(**inputs)
+    assert bad.status == "UNKNOWN" and not bad.metrics
+
+
+def test_nested_arrays_without_dtype_use_the_flag_value_instead_of_object_truthiness():
+    result = sensitivity.check_arrays(
+        terms={"move": [1, 2]}, rewards=[1, 2], values=Array([Array([0]), Array([0])]),
+        advantages=[3, 2], dones=Array([Array([0]), Array([1])]), gamma=1, gae_lambda=1,
+    )  # fmt: skip
+    assert result.ok and result.metrics["move"].delta == ((3,), (2,))
+
+
+@pytest.mark.parametrize("fault", ["alias", "coarse_term", "coarse_total", "coarse_target"])
+def test_either_check_can_fail_even_if_the_other_is_unknown(fault):
+    reward = [1, 2]
+    coarse = Array(reward)
+    coarse.dtype = "float16"
+    columns = {
+        "alias": reward, "coarse_term": coarse, "coarse_total": [1, 2], "coarse_target": [1, 9],
+    }  # fmt: skip
+    parts = {"only": columns[fault]}
+    data = {
+        "rewards": coarse if fault == "coarse_total" else reward,
+        "values": [0, 0], "advantages": coarse if fault == "coarse_target" else [1, 9],
+        "dones": [1, 1], "gamma": 1, "gae_lambda": 1,
+    }  # fmt: skip
+    observed = gae.check_arrays(**data)
+    accounted = check_terms(terms=parts, rewards=data["rewards"])
+    assert {observed.status, accounted.status} == {"UNKNOWN", "FAIL"}
+    result = sensitivity.check_arrays(terms=parts, **data)
+    assert result.status == "FAIL" and not result.metrics
+    assert result.findings == observed.findings + accounted.findings
 
 
 @pytest.mark.parametrize("field", ["returns", "mask", "next_values", "terminated", "truncated"])

@@ -9,9 +9,9 @@ from types import MappingProxyType
 from typing import Any
 
 from . import gae
-from ._arrays import Grid, _coarse, _grid, _plain, _shared
+from ._arrays import Grid, _coarse, _grid, _plain
 from .report import Finding, Report
-from .terms import check_arrays as check_terms
+from .terms import _Batch
 
 
 @dataclass(frozen=True)
@@ -73,30 +73,24 @@ def check_arrays(
     def unknown(reason: str) -> Result:
         return Result((Finding("UNKNOWN", "sensitivity", reason=reason),), boundary)
 
-    if additive is not True or raw is not True:
-        return unknown("removal requires additive rewards and raw advantages or returns")
-    # Freeze the arrays once so that the two checks and the calculation see the same data.
-    if not isinstance(terms, Mapping):
-        return unknown("supply named reward contributions")
-    if any(_shared(rewards, x) for x in terms.values()):
-        return unknown("record total rewards independently of the contributions")
-    measured = (("advantages", advantages), ("returns", returns), ("rewards", rewards))
-    for name, x in (*measured, *terms.items()):
-        if why := _coarse(name, x):
-            return unknown(why)
-    terms = {name: _plain(x) for name, x in terms.items()}
+    # Freeze once. Each check can still prove a failure when the other lacks evidence.
     inputs = dict(
-        layout, rewards=rewards, values=values, advantages=advantages, returns=returns,
+        layout, values=values, advantages=advantages, returns=returns,
         gamma=gamma, gae_lambda=gae_lambda, mask=mask,
     )  # fmt: skip
+    why = _coarse("advantages", advantages) or _coarse("returns", returns)
     data = {k: _plain(v) for k, v in inputs.items()}
     for name, original in inputs.items():
         if original is not None and data[name] is None:
-            return unknown(f"{name} was supplied but contains no data")
-    observed = gae.check_arrays(time_major=time_major, **data)
-    parts = check_terms(
-        terms=terms, rewards=data["rewards"], mask=data["mask"], time_major=time_major,
-        complete=complete, expected_terms=expected_terms, precision=precision,
+            why = f"{name} was supplied but contains no data"
+            data[name] = []  # a missing mask is not permission to include every step
+    batch = _Batch(terms, data["mask"], time_major, precision, rewards)
+    data["rewards"] = batch.actual
+    if raw is not True:
+        why = "removal requires raw advantages or returns"
+    observed = gae._unknown(why) if why else gae.check_arrays(time_major=time_major, **data)
+    parts = batch.check(
+        complete=complete, expected_terms=expected_terms, additive=additive,
         resolution=resolution, source=data.get("source", "arrays"),
     )  # fmt: skip
     findings = observed.findings + parts.findings
@@ -104,24 +98,25 @@ def check_arrays(
     if not observed.ok or not parts.ok:
         return Result(findings, boundary, observed.note or parts.note)
 
-    steps, envs = len(parts.tolerance), len(parts.tolerance[0])
-
-    def grid(x: Any) -> Grid:
-        result = _grid(x, steps, envs, time_major)
-        assert result is not None  # both checks established this layout
-        return result
-
-    reward, value = grid(data["rewards"]), grid(data["values"])
-    target = grid(data["returns"] if returns is not None else data["advantages"])
-    cut = grid(data["truncated"]) if data.get("truncated") is not None else [[False] * envs] * steps
-    if data.get("episode_starts") is not None:
-        ended = [*grid(data["episode_starts"])[1:], [True] * envs]
+    steps, envs = batch.steps, batch.envs
+    grids: dict[str, Grid] = {}
+    fields = ("rewards", "values", "advantages", "returns")
+    for key in (*fields, "truncated", "episode_starts", "dones", "terminated"):
+        if data.get(key) is not None:
+            grid = _grid(data[key], steps, envs, time_major)
+            if grid is None:
+                return unknown(f"{key} does not match steps={steps} envs={envs}")
+            grids[key] = grid
+    reward, value = grids["rewards"], grids["values"]
+    target = grids.get("returns") or grids["advantages"]
+    cut = grids.get("truncated") or [[False] * envs] * steps
+    if "episode_starts" in grids:
+        ended = [*grids["episode_starts"][1:], [True] * envs]
     else:
-        ended = grid(data["dones"] if data.get("dones") is not None else data["terminated"])
+        ended = grids.get("dones") or grids["terminated"]
     discount = data["gamma"] * data["gae_lambda"]
     metrics: dict[str, Effect] = {}
-    for name, raw_term in terms.items():
-        term = grid(raw_term)
+    for name, term in batch.parts.items():
         delta: list[list[float | None]] = [[None] * envs for _ in range(steps)]
         resolved = flips = 0
         for env in range(envs):
