@@ -498,3 +498,56 @@ def test_check_named_observation_and_loss_boundaries_before_assuming_matches():
     mixed = rollout.check_observations({"policy": [1]}, [1], actor_ids=[1], stored_ids=[1])
     assert mixed.status == "UNKNOWN"
     assert rollout.check_loss("", expected_ids=[2], consumed_ids=[2]).status == "UNKNOWN"
+
+
+def test_distinct_observation_fields_do_not_guarantee_independent_captures():
+    shared = [1.0, 2.0]
+    actor = {"frame": shared, "history": shared.copy()}
+    stored = {"frame": shared.copy(), "history": shared.copy()}
+    assert compare(actor, stored, [4, 5]).ok
+    stored["history"] = shared
+    report = compare(actor, stored, [4, 5])
+    assert report.status == "UNKNOWN" and "clone" in str(report)
+    stored["frame"][1] += 1
+    wrong = compare(actor, stored, [4, 5])
+    assert wrong.status == "FAIL" and wrong.findings[0].position == "id=5 field=frame"
+    assert "clone" in str(wrong)
+
+
+@pytest.mark.parametrize("invalid", [{"rtol": -1}, {"atol": float("nan")}, {"rtol": None}])
+def test_bad_tolerance_does_not_hide_bad_loss_inputs(invalid):
+    args = {
+        "expected_ids": [4, 5],
+        "consumed_ids": [5, 4],
+        "expected_weights": [1, 1],
+        "consumed_weights": [1, 2],
+        "expected_denominator": 2,
+        "denominator": 3,
+    }
+    uncertain = rollout.check_loss("actor", **args, **invalid)
+    assert uncertain.status == "UNKNOWN" and "atol and rtol" in str(uncertain)
+    args.update(consumed_weights=[1, float("nan")], denominator=float("inf"))
+    bad = rollout.check_loss("actor", **args, **invalid)
+    assert bad.coverage["loss_weights"] == bad.coverage["denominator"] == "FAIL"
+    assert "id=4" in str(bad) and "not finite" in str(bad)
+    unpaired = rollout.check_loss("actor", **{**args, "consumed_ids": None}, **invalid)
+    assert unpaired.status == "FAIL" and "consumed[1]" in str(unpaired)
+
+
+def test_cross_field_alias_is_read_once_before_checking_for_a_contradiction():
+    frame = Array([1, 2])
+    actor = {"current": frame, "previous": [0, 1]}
+    stored = {"current": [1, 2], "previous": frame}
+    report = compare(actor, stored, [10, 11])
+    assert report.status == "FAIL" and report.findings[0].position == "id=10 field=previous"
+
+
+@pytest.mark.sb3
+def test_interleaved_field_views_can_cross_between_torch_and_numpy():
+    import torch
+
+    frames = torch.zeros(5, 2)
+    actor = {"current": frames[:-1, 0], "previous": frames[1:, 1]}
+    stored = {"current": frames[:-1, 1].numpy(), "previous": frames[1:, 0].numpy()}
+    assert compare(actor, stored, range(4)).status == "UNKNOWN"
+    assert compare(actor, {k: v.copy() for k, v in stored.items()}, range(4)).ok

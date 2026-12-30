@@ -32,13 +32,28 @@ def _cell_problem(x: Any, flag: bool) -> tuple[str, str]:
     return "", ""
 
 
+def _objects(x: Any) -> bool:
+    return getattr(getattr(x, "dtype", None), "kind", None) == "O"
+
+
 def _plain(x: Any) -> Any:
     """Tensors, arrays and their scalars become plain nested lists and numbers."""
     if getattr(x, "is_nested", False):  # rows of different length without padding
         return [row.tolist() for row in x.unbind()]
     if hasattr(x, "tolist"):
-        return x.tolist()
-    return [_plain(item) for item in x] if isinstance(x, (list, tuple)) else x
+        # Object arrays can still hold tensors or vectors after the outer conversion.
+        return _plain(x.tolist()) if _objects(x) or not hasattr(x, "dtype") else x.tolist()
+    if isinstance(x, tuple):  # preserve composite action IDs
+        return tuple(map(_plain, x))
+    return list(map(_plain, x)) if isinstance(x, list) else x
+
+
+def _snapshot(cache: dict[int, Any], value: Any) -> Any:
+    """Read a column once and retain its source so the object ID stays unique."""
+    key = id(value)
+    if key not in cache:
+        cache[key] = value, _plain(value)
+    return cache[key][1]
 
 
 class _View(NamedTuple):
@@ -121,8 +136,11 @@ def _storage(value: Any) -> tuple[set[int], list[tuple[str, _View]]]:
         elif hasattr(x, "tolist"):
             if view := _view(x):
                 views.append((str(getattr(x, "device", "cpu")), view))
-            elif not hasattr(x, "dtype"):
+            elif getattr(x, "ndim", None) != 0:
                 mutable.add(id(x))
+            if _objects(x):
+                for item in x.flat:
+                    visit(item)
 
     visit(value)
     return mutable, sorted(views)
@@ -152,12 +170,14 @@ def _shared(a: Any, b: Any) -> bool:
 
 def _coarse(name: str, x: Any) -> str:
     """A list of tensor scalars still carries the storage precision of its elements."""
+    if _objects(x):
+        x = tuple(x.flat)
     if isinstance(x, (list, tuple)):
         for item in x:
             if problem := _coarse(name, item):
                 return problem
     elif hasattr(x, "dtype"):
-        kind = str(x.dtype).rsplit(".", 1)[-1]
+        kind = getattr(x.dtype, "name", None) or str(x.dtype).rsplit(".", 1)[-1]
         if "float16" in kind:
             return f"{name} are {kind}, too coarse to judge: copy them before the cast to half precision"
     return ""

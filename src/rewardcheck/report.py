@@ -41,6 +41,10 @@ class Report:
         ranks = [_ORDER.index(f.status) if f.status in _ORDER else 0 for f in self.findings]
         return _ORDER[min(ranks)] if ranks else "UNKNOWN"
 
+    def _check_status(self, name: str) -> str:
+        group = tuple(f for f in self.findings if f.check == name)
+        return Report(group).status if group else "NOT_CHECKED"
+
     @property
     def ok(self) -> bool:
         return self.status == "PASS"

@@ -13,11 +13,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
-from ._arrays import _cell_problem, _grid, _plain, _shape, _shared
+from ._arrays import _cell_problem, _grid, _plain, _shape, _shared, _snapshot
 from .report import Finding, Report
 
 _ID = int | tuple[int, int, int, int]
 _Records = list[_ID | None]
+_TOLERANCE = "atol and rtol must be finite and nonnegative"
 _PROBES = {
     "observations": "Copy the actor input before stepping and read back the same action after storage.",
     "padding": "Compare each trajectory with its length before padding, including the last action.",
@@ -38,11 +39,7 @@ class Result(Report):
 
     @property
     def coverage(self) -> dict[str, str]:
-        result = {}
-        for name in _PROBES:
-            checks = tuple(f for f in self.findings if f.check == name)
-            result[name] = Report(checks).status if checks else "NOT_CHECKED"
-        return result
+        return {name: self._check_status(name) for name in _PROBES}
 
     @property
     def next_probe(self) -> str:
@@ -100,6 +97,11 @@ def _index(records: _Records, side: str, issues: list[Finding]) -> dict[_ID, int
         elif count > 1:
             issues.append(_unknown("observations", f"ambiguous {side} ID at {_where(key)}"))
     return {key: i for i, key in enumerate(records) if key is not None and counts[key] == 1}
+
+
+def _tolerance(atol: Any, rtol: Any) -> tuple[float, float] | None:
+    limits = _plain(atol), _plain(rtol)
+    return None if any(_cell_problem(x, False)[0] or x < 0 for x in limits) else limits
 
 
 def _close(a: float, b: float, atol: float, rtol: float) -> bool:
@@ -171,32 +173,34 @@ def check_observations(
             None if read is None else len(read),
         )
 
-    atol, rtol = _plain(atol), _plain(rtol)
+    limits = _tolerance(atol, rtol)
     if not keys or not read:
         issues.append(_unknown("observations", "need nonempty action IDs on both sides"))
     left, right = _index(keys or [], "actor", issues), _index(read or [], "stored", issues)
-    if any(_cell_problem(x, False)[0] or x < 0 for x in (atol, rtol)):
-        issues.append(_unknown("observations", "atol and rtol must be finite and nonnegative"))
+    if limits is None:
+        issues.append(_unknown("observations", _TOLERANCE))
         left, right = {}, {}
+    else:
+        atol, rtol = limits
     if left.keys() != right.keys():
         issues.append(_unknown("observations", "the captures must cover the same action IDs"))
     if isinstance(actor, Mapping) != isinstance(stored, Mapping):
         issues.append(_unknown("observations", "capture the same fields on both sides"))
         left, right = {}, {}
-    actor = actor if isinstance(actor, Mapping) else {"obs": actor}
-    stored = stored if isinstance(stored, Mapping) else {"obs": stored}
+    actor = dict(actor.items()) if isinstance(actor, Mapping) else {"obs": actor}
+    stored = dict(stored.items()) if isinstance(stored, Mapping) else {"obs": stored}
+    if _shared(tuple(actor.values()), tuple(stored.values())):
+        reason = "the captures share storage. Copy or clone the actor input before step"
+        issues.append(_unknown("observations", reason))
     names = dict.fromkeys((*actor.keys(), *stored.keys()))
     if not names or set(actor.keys()) != set(stored.keys()):
         issues.append(_unknown("observations", "need identical nonempty observation fields"))
     fields = {}
     columns: list[tuple[str, str, Any, _Records | None]] = []
+    converted: dict[int, Any] = {}
     for name in names:
-        left_field, right_field = actor.get(name), stored.get(name)
-        if _shared(left_field, right_field):
-            reason = f"field={name} shares a reference. Copy or clone the actor input before step"
-            issues.append(_unknown("observations", reason))
-        a = _plain(left_field)
-        b = a if left_field is right_field else _plain(right_field)
+        a = _snapshot(converted, actor.get(name))
+        b = _snapshot(converted, stored.get(name))
         columns.extend(((name, "actor", a, keys), (name, "stored", b, read)))
         if any(
             not isinstance(x, (list, tuple)) or len(x) != n
@@ -373,8 +377,7 @@ def _weights(
     seen: _Records | None,
     expected: Any,
     actual: Any,
-    atol: float,
-    rtol: float,
+    limits: tuple[float, float] | None,
 ) -> Finding:
     """Repeated uses are interchangeable only within the same action ID."""
     check = "loss_weights"
@@ -405,6 +408,8 @@ def _weights(
             else:
                 group.setdefault(key, []).append(weight)
         groups.append(group)
+    if limits is None:
+        return _unknown(check, _TOLERANCE)
     left, right = groups
     # Unknown IDs on both sides could supply matching uses in a different order.
     if wanted and seen and None in wanted and None in seen:
@@ -415,14 +420,14 @@ def _weights(
             incomplete.add(key)
             continue
         for a, b in zip(sorted(weights), sorted(used), strict=True):
-            if not _close(a, b, atol, rtol):
+            if not _close(a, b, *limits):
                 return Finding("FAIL", check, _where(key), a, b, "different weight for this action")
     if incomplete or left.keys() != right.keys() or None in (wanted or ()) or None in (seen or ()):
         return _unknown(check, "cannot pair every weight by action ID")
     return Finding("PASS", check, reason="weights match for each action")
 
 
-def _denominator(a: Any, b: Any, atol: float, rtol: float) -> Finding:
+def _denominator(a: Any, b: Any, limits: tuple[float, float] | None) -> Finding:
     a, b = _plain(a), _plain(b)
     check = "denominator"
     status, reason = _cell_problem(b, False)
@@ -430,9 +435,12 @@ def _denominator(a: Any, b: Any, atol: float, rtol: float) -> Finding:
         return Finding(status, check, reason=f"actual divisor {reason}")
     if _cell_problem(a, False)[0] or a <= 0 or status:
         return _unknown(check, "need a positive expected divisor and the actual divisor")
-    if b <= 0 or not _close(a, b, atol, rtol):
-        return Finding("FAIL", check, expected=a, observed=b, reason="check the reduction divisor")
-    return Finding("PASS", check, reason="reduction divisor matches")
+    if b > 0:
+        if limits is None:
+            return _unknown(check, _TOLERANCE)
+        if _close(a, b, *limits):
+            return Finding("PASS", check, reason="reduction divisor matches")
+    return Finding("FAIL", check, expected=a, observed=b, reason="check the reduction divisor")
 
 
 def check_loss(
@@ -490,21 +498,11 @@ def check_loss(
                 )
         if not findings:
             findings.append(Finding("PASS", "loss", reason=f"{len(seen)} uses match"))
-    atol, rtol = _plain(atol), _plain(rtol)
-    invalid = any(_cell_problem(x, False)[0] or x < 0 for x in (atol, rtol))
-    reason = "atol and rtol must be finite and nonnegative"
+    limits = _tolerance(atol, rtol)
     if expected_weights is not None or consumed_weights is not None:
-        findings.append(
-            _unknown("loss_weights", reason)
-            if invalid
-            else _weights(wanted, seen, expected_weights, consumed_weights, atol, rtol)
-        )
+        findings.append(_weights(wanted, seen, expected_weights, consumed_weights, limits))
     if expected_denominator is not None or denominator is not None:
-        findings.append(
-            _unknown("denominator", reason)
-            if invalid
-            else _denominator(expected_denominator, denominator, atol, rtol)
-        )
+        findings.append(_denominator(expected_denominator, denominator, limits))
     return Result(
         tuple(findings),
         f"{name} loss",
