@@ -1,4 +1,4 @@
-"""rsl_rl's own OnPolicyRunner and PPO on CPU, stopped before the first update.
+"""rsl_rl's own OnPolicyRunner and PPO on CPU, stopped before the first optimizer step.
 
 rsl_rl marks the step that ended an episode, folds the time-limit bootstrap into the reward
 and keeps only standardized advantages, so the raw signal is returns - values.
@@ -6,6 +6,7 @@ and keeps only standardized advantages, so the raw signal is returns - values.
 
 from hashlib import sha256
 from importlib.metadata import version
+from unittest.mock import patch
 
 import pytest
 
@@ -16,7 +17,15 @@ class Stop(Exception):
     pass
 
 
-def make_runner(num_envs, steps, seed):
+@pytest.fixture(autouse=True)
+def isolate_cpu_rng():
+    import torch
+
+    with torch.random.fork_rng(devices=[]):
+        yield
+
+
+def make_runner(num_envs, steps, seed, *, reuse=False, recurrent_rnd=False):
     import torch
     from rsl_rl.env import VecEnv
     from rsl_rl.runners import OnPolicyRunner
@@ -29,11 +38,25 @@ def make_runner(num_envs, steps, seed):
             self.num_envs, self.num_actions, self.max_episode_length = num_envs, 2, 7
             self.episode_length_buf = torch.arange(num_envs) % 7  # staggered endings
             self.device, self.cfg = "cpu", {}
+            self.frame = torch.empty(num_envs, 5)
+            self.t, self.step_dt = 0, 0.02
+
+        @property
+        def unwrapped(self):
+            return self
 
         def get_observations(self):
-            return TensorDict({"policy": torch.randn(num_envs, 5)}, batch_size=[num_envs])
+            policy = self.frame.normal_() if reuse else torch.randn(num_envs, 5)
+            obs = {"policy": policy}
+            if recurrent_rnd:
+                # A test-only ID channel for RND. A real terminal policy input can also be zero.
+                obs["row"] = torch.arange(num_envs).float()[:, None] * steps + self.t + 1
+                if self.t == 1:
+                    policy[0].zero_()
+            return TensorDict(obs, batch_size=[num_envs])
 
         def step(self, actions):
+            self.t += 1
             self.episode_length_buf += 1
             dones = self.episode_length_buf >= self.max_episode_length
             self.episode_length_buf[dones] = 0
@@ -42,6 +65,8 @@ def make_runner(num_envs, steps, seed):
             return self.get_observations(), torch.randn(num_envs), dones.float(), extras
 
     model = {"class_name": "MLPModel", "hidden_dims": [32, 32], "activation": "elu"}
+    if recurrent_rnd:
+        model.update(class_name="RNNModel", rnn_type="gru", rnn_hidden_dim=8)
     cfg = {
         "num_steps_per_env": steps,
         "save_interval": 100,
@@ -50,7 +75,18 @@ def make_runner(num_envs, steps, seed):
         "actor": {**model, "distribution_cfg": {"class_name": "GaussianDistribution"}},
         "critic": model,
     }
-    torch.manual_seed(seed)
+    if recurrent_rnd:
+        cfg["obs_groups"]["rnd_state"] = ["policy", "row"]
+        cfg["algorithm"].update(
+            num_mini_batches=1,
+            rnd_cfg={
+                "weight": 0.1,
+                "num_outputs": 4,
+                "predictor_hidden_dims": [8],
+                "target_hidden_dims": [8],
+            },
+        )
+    torch.random.default_generator.manual_seed(seed)
     return OnPolicyRunner(Env(), cfg, log_dir=None, device="cpu")
 
 
@@ -60,16 +96,19 @@ def first_rollout(runner, edit=None):
     original = runner.alg.compute_returns
 
     def compute_returns(obs):
-        original(obs)
+        def save_last_values(module, inputs, output):
+            seen["last_values"] = output.clone()
+
+        with runner.alg.critic.register_forward_hook(save_last_values):
+            original(obs)
         st = runner.alg.storage
         if edit:
             st.rewards[edit] += 1.0  # a bonus applied after the returns were computed
         seen.update(rewards=st.rewards, values=st.values, returns=st.returns, dones=st.dones)
-        seen.update(last_values=runner.alg.critic(obs), stored=st.advantages)
+        seen.update(stored=st.advantages)
         raise Stop
 
-    runner.alg.compute_returns = compute_returns
-    with pytest.raises(Stop):
+    with patch.object(runner.alg, "compute_returns", compute_returns), pytest.raises(Stop):
         runner.learn(1)
     return seen
 
@@ -123,3 +162,178 @@ def test_reading_dones_as_episode_starts_is_caught_and_explained():
     zeros = [0.0] * 8
     report = check(runner, seen, dones=None, episode_starts=seen["dones"], last_dones=zeros)
     assert report.status == "FAIL" and "pass dones" in report.note
+
+
+@pytest.mark.parametrize("drop_timeout", [False, True])
+def test_storage_matches_external_rnd_and_timeout_before_gae(drop_timeout):
+    import torch
+
+    from rewardcheck import terms
+
+    runner = make_runner(2, 8, seed=4, recurrent_rnd=True)
+    alg = runner.alg
+    process = alg.process_env_step
+    parts = {"env": [], "rnd": [], "timeout": []}
+
+    def capture(obs, rewards, dones, extras):
+        # RSL-RL uses the current transition's value for the timeout adjustment.
+        parts["env"].append(rewards.clone())
+        value = alg.transition.values.squeeze(-1)
+        parts["timeout"].append(alg.gamma * value * extras["time_outs"])
+        if drop_timeout:
+            extras = {**extras, "time_outs": torch.zeros_like(extras["time_outs"])}
+        result = process(obs, rewards, dones, extras)
+        parts["rnd"].append(result["Rnd/mean_intrinsic_reward"].clone())
+        return result
+
+    with patch.object(alg, "process_env_step", capture):
+        seen = first_rollout(runner)
+    assert check(runner, seen).ok  # even the corrupted reward is consistent with these returns
+    amounts = {name: torch.stack(rows) for name, rows in parts.items()}
+    assert amounts["timeout"].nonzero().tolist() == [[5, 1]]
+    report = terms.check_arrays(terms=amounts, rewards=seen["rewards"], time_major=True)
+    if drop_timeout:
+        assert [f.position for f in report.findings if f.status == "FAIL"] == ["env=1 t=5"]
+    else:
+        assert report.ok, report
+
+
+@pytest.mark.parametrize("fault", ["none", "shift", "swap", "reuse"])
+def test_frozen_actor_inputs_match_observations_stored_with_each_action(fault):
+    import torch
+
+    from rewardcheck import rollout
+
+    runner = make_runner(2, 8, seed=5, reuse=fault == "reuse")
+    frames, actions, resets = [], [], []
+
+    def capture(module, inputs):
+        frames.append(inputs[0]["policy"].clone())  # before env.step can overwrite the frame
+        resets.append((runner.env.episode_length_buf == 0) & (runner.env.t > 0))
+
+    actor = runner.alg.actor
+    with (
+        actor.register_forward_pre_hook(capture),
+        actor.register_forward_hook(lambda module, inputs, output: actions.append(output.clone())),
+    ):
+        first_rollout(runner)
+    st = runner.alg.storage
+    # Match by action, independently of observation values. These seeded samples are unique.
+    episodes = torch.stack(resets).cumsum(0).tolist()
+    assert episodes[-1] == [1, 1]
+    keys = [(0, e, ep, t) for t, row in enumerate(episodes) for e, ep in enumerate(row)]
+    by_action = dict(zip(map(tuple, torch.cat(actions).tolist()), keys, strict=True))
+    assert len(by_action) == len(keys)
+    stored_ids = [by_action[tuple(a)] for a in st.actions.flatten(0, 1).tolist()]
+    stored = st.observations["policy"].clone()
+    if fault == "shift":
+        stored[2, 1] = stored[3, 1]
+    elif fault == "swap":
+        stored[2] = stored[2].flip(0)
+    elif fault == "reuse":
+        assert torch.equal(stored[:-1], torch.stack(frames[1:]))
+    # Reverse the stored records, including the first actions after each reset.
+    report = rollout.check_observations(
+        {"policy": torch.cat(frames)},
+        {"policy": stored.flatten(0, 1).flip(0)},
+        actor_ids=keys,
+        stored_ids=stored_ids[::-1],
+    )
+    if fault == "none":
+        assert report.ok, report
+    else:
+        env, step = {"shift": (1, 2), "swap": (0, 2), "reuse": (0, 0)}[fault]
+        assert report.status == "FAIL", report
+        assert (
+            report.findings[0].position == f"worker=0 env={env} episode=0 t={step} field=policy[0]"
+        )
+
+
+@pytest.fixture
+def recurrent_rollout():
+    import torch
+
+    runner = make_runner(2, 6, seed=6, recurrent_rnd=True)
+    runner.env.episode_length_buf[:] = torch.tensor([5, 0])  # segments [2, 4] and [6]
+    seen = first_rollout(runner)
+    assert seen["dones"].squeeze(-1).nonzero().tolist() == [[1, 0]]
+    return runner
+
+
+def test_recurrent_batch_round_trips_action_ids(recurrent_rollout):
+    from rsl_rl.utils import unpad_trajectories
+
+    from rewardcheck import rollout
+
+    storage = recurrent_rollout.alg.storage
+    (batch,) = storage.recurrent_mini_batch_generator(1, 1)
+    assert batch.actions.shape[:2] == batch.advantages.shape[:2] == (6, 2)
+    mask, obs = batch.masks, batch.observations
+    assert mask.shape == (6, 3) and mask.sum() == 12
+    assert mask[1, 0] and not obs["policy"][1, 0].any()  # real terminal zero
+
+    def check_batch(marks):
+        restored = unpad_trajectories(obs, marks)
+        return rollout.check_padding(
+            marks,
+            lengths=[2, 4, 6],
+            expected_ids=range(1, 13),
+            padded_ids=obs["row"].squeeze(-1).long(),
+            restored_ids=restored["row"].squeeze(-1).T.flatten().long(),
+        )
+
+    report = check_batch(mask)
+    assert report.ok and report.coverage["loss"] == "NOT_CHECKED", report
+    wrong = mask.clone()
+    wrong[1, 0], wrong[2, 0] = False, True  # drop a terminal, include padding
+    bad = check_batch(wrong)
+    assert bad.expected == bad.observed == 12
+    assert [(f.check, f.position) for f in bad.findings if f.status == "FAIL"] == [
+        ("padding", "trajectory=0 t=1"),
+        ("padding", "trajectory=0 t=2"),
+        ("restored_ids", "index=1"),
+    ]
+
+
+@pytest.mark.parametrize("fault", ["none", "unmasked", "swap"])
+def test_recurrent_rnd_uses_only_real_rows_after_masking(recurrent_rollout, fault):
+    import torch
+
+    from rewardcheck import rollout
+
+    alg = recurrent_rollout.alg
+    rnd = alg.rnd
+    compute_loss = rnd.compute_loss
+    rows, embeddings = {}, {}
+
+    def capture(module, inputs, output):
+        rows[module] = inputs[0][..., -1].long().flatten().tolist()
+        embeddings[module] = output.detach()
+
+    def loss(obs, masks):
+        assert obs.batch_size == masks.shape == (6, 3)
+        if fault == "unmasked":  # reproduce the behavior fixed by RSL-RL #314
+            masks = None
+        elif fault == "swap":
+            masks = masks.clone()
+            masks[1, 0], masks[2, 0] = False, True
+        with (
+            rnd.predictor.register_forward_hook(capture),
+            rnd.target.register_forward_hook(capture),
+        ):
+            value = compute_loss(obs, masks)
+        assert torch.isfinite(value) and value.requires_grad
+        assert rows[rnd.predictor] == rows[rnd.target]
+        error = embeddings[rnd.predictor] - embeddings[rnd.target]
+        torch.testing.assert_close(value.detach(), error.square().mean())
+        raise Stop  # after the actual loss, before backward or any optimizer step
+
+    with patch.object(rnd, "compute_loss", loss), pytest.raises(Stop):
+        alg.update()
+    report = rollout.check_loss("rnd", expected_ids=range(1, 13), consumed_ids=rows[rnd.predictor])
+    assert report.observed == (18 if fault == "unmasked" else 12)
+    if fault == "none":
+        assert report.ok, report
+    else:
+        wrong = {f.position for f in report.findings if f.status == "FAIL"}
+        assert wrong == ({"id=0"} if fault == "unmasked" else {"id=0", "id=2"})
