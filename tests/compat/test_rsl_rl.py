@@ -25,7 +25,7 @@ def isolate_cpu_rng():
         yield
 
 
-def make_runner(num_envs, steps, seed, *, reuse=False, recurrent_rnd=False):
+def make_runner(num_envs, steps, seed, *, reuse=False, recurrent_rnd=False, checked=None):
     import torch
     from rsl_rl.env import VecEnv
     from rsl_rl.runners import OnPolicyRunner
@@ -86,6 +86,8 @@ def make_runner(num_envs, steps, seed, *, reuse=False, recurrent_rnd=False):
                 "target_hidden_dims": [8],
             },
         )
+    if checked is not None:
+        cfg["algorithm"].update(class_name="rewardcheck.rsl_rl:CheckedPPO", **checked)
     torch.random.default_generator.manual_seed(seed)
     return OnPolicyRunner(Env(), cfg, log_dir=None, device="cpu")
 
@@ -402,3 +404,291 @@ def test_recurrent_training_checks_each_rollout_before_storage_is_reused(reuse):
         runner.learn(2)
     assert steps == 2 * alg.num_mini_batches * alg.num_learning_epochs
     assert digest(runner) != before
+
+
+def _run_updates(runner):
+    import torch
+
+    steps = []
+    forwards = []
+    with (
+        runner.alg.optimizer.register_step_pre_hook(lambda *args: steps.append(1)),
+        runner.alg.critic.register_forward_hook(lambda *args: forwards.append(1)),
+    ):
+        runner.learn(2)
+    return digest(runner), torch.get_rng_state().tolist(), runner.env.t, len(steps), len(forwards)
+
+
+def test_live_first_ppo_update_has_no_extra_step_forward_or_rng_draw(capsys):
+    baseline = _run_updates(make_runner(20, 8, seed=17))
+    runner = make_runner(20, 8, seed=17, checked={})
+    assert runner.alg.report is None
+    assert _run_updates(runner) == baseline
+    report = runner.alg.report
+    assert report.ok, report
+    assert "envs=16/20" in report.boundary and "obs_fields=1" in report.boundary
+    assert {f.check for f in report.findings} == {
+        "actions",
+        "actions_log_prob",
+        "advantages",
+        "observations",
+        "values",
+        "dones",
+        "reward_sum",
+        "gae_local",
+    }
+    assert not runner.alg._rows and not runner.alg.critic._forward_hooks
+    assert capsys.readouterr().out.count("RewardCheck RSL-RL PASS") == 1
+
+
+@pytest.mark.parametrize("per_batch", [False, True])
+@pytest.mark.parametrize("field", ["advantages", "actions_log_prob"])
+@pytest.mark.parametrize("value", [321.0, float("nan")])
+def test_ppo_loss_input_corrupted_between_returns_and_update(field, value, per_batch):
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(
+        2,
+        8,
+        seed=17,
+        checked={"rewardcheck_strict": True, "normalize_advantage_per_mini_batch": per_batch},
+    )
+    alg = runner.alg
+    compute = alg.compute_returns
+    before = digest(runner)
+    steps = []
+
+    def corrupt(obs):
+        compute(obs)
+        getattr(alg.storage, field)[3, 1] = value
+
+    with (
+        patch.object(alg, "compute_returns", corrupt),
+        alg.optimizer.register_step_pre_hook(lambda *args: steps.append(1)),
+        pytest.raises(RewardCheckError, match=f"FAIL {field} env=1 t=3"),
+    ):
+        runner.learn(1)
+    assert not steps and digest(runner) == before
+
+
+@pytest.mark.parametrize("drop", ["time_outs", "dones"])
+def test_strict_ppo_blocks_internally_consistent_storage_faults_before_update(drop):
+    from rsl_rl.algorithms import PPO
+
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(2, 8, seed=4, checked={"rewardcheck_strict": True})
+    alg = runner.alg
+    process = PPO.process_env_step
+    before = digest(runner)
+    steps = []
+
+    def corrupt(self, obs, rewards, dones, extras):
+        # Destroy the original in place. A shared view would show the same value on both sides.
+        if drop == "time_outs":
+            extras["time_outs"].zero_()
+        elif self.storage.step == 6:
+            dones.zero_()
+        return process(self, obs, rewards, dones, extras)
+
+    with (
+        patch.object(PPO, "process_env_step", corrupt),
+        alg.optimizer.register_step_pre_hook(lambda *args: steps.append(1)),
+    ):
+        with pytest.raises(RewardCheckError) as error:
+            runner.learn(2)
+        assert error.value.report is alg.report
+        with pytest.raises(RewardCheckError):
+            alg.update()  # catching the failure cannot turn the next attempt into a PASS
+    assert not steps and digest(runner) == before and not alg._rows
+    failed = [(f.check, f.position) for f in alg.report.findings if f.status == "FAIL"]
+    expected = ("reward_sum", "env=1 t=5") if drop == "time_outs" else ("dones", "env=0 t=6")
+    assert failed == [expected]
+    assert any(f.check == "gae_local" and f.status == "PASS" for f in alg.report.findings)
+
+
+@pytest.mark.parametrize(
+    "fault, check_name",
+    [
+        ("reuse", "observations"),
+        ("actions", "actions"),
+        ("values", "values"),
+        ("returns", "gae_local"),
+        ("rewards", "reward_sum"),
+    ],
+)
+def test_observe_ppo_reads_storage_after_returns_and_keeps_training(fault, check_name, capsys):
+    runner = make_runner(2, 8, seed=5, checked={}, reuse=fault == "reuse")
+    alg = runner.alg
+    compute = alg.compute_returns
+
+    def corrupt(obs):
+        compute(obs)
+        if fault != "reuse":
+            getattr(alg.storage, fault)[3, 1] += 0.5
+
+    with patch.object(alg, "compute_returns", corrupt):
+        _, _, env_steps, optim_steps, _ = _run_updates(runner)
+    assert (env_steps, optim_steps) == (16, 8)
+    assert alg.report.status == "FAIL"
+    where = "env=0 t=0 field=policy" if fault == "reuse" else "env=1 t=3"
+    failures = [(f.check, f.position) for f in alg.report.findings if f.status == "FAIL"]
+    assert (check_name, where) in failures
+    assert not alg._rows and capsys.readouterr().err.count("RewardCheck RSL-RL") == 1
+
+
+@pytest.mark.parametrize("signals", ["absent", "sparse", "zero"])
+def test_timeout_summary_only_counts_declared_events(signals):
+    runner = make_runner(2, 8, seed=13, checked={"rewardcheck_strict": True})
+    step = runner.env.step
+
+    def signal(actions):
+        obs, reward, dones, info = step(actions)
+        if signals == "absent" or (signals == "sparse" and not info["time_outs"].any()):
+            info = {}
+        elif signals == "zero":
+            info["time_outs"].zero_()
+        return obs, reward, dones, info
+
+    with patch.object(runner.env, "step", signal):
+        runner.learn(1)
+    report = runner.alg.report
+    assert report.ok, report
+    count = {"absent": "unreported", "sparse": "1", "zero": "0"}[signals]
+    assert f"declared_timeouts={count}" in report.boundary
+
+
+def test_ppo_refuses_unsupported_configuration():
+    from rewardcheck.rsl_rl import CheckedPPO
+
+    runner = make_runner(2, 8, seed=5, checked={})
+    with pytest.raises(ValueError, match="uncompiled"):
+        runner.alg.compile("default")
+    with pytest.raises(ValueError, match="single-process"):
+        alg = runner.alg
+        CheckedPPO(
+            alg.actor, alg.critic, alg.storage, multi_gpu_cfg={"global_rank": 0, "world_size": 2}
+        )
+    with pytest.raises(ValueError, match="RND"):
+        make_runner(2, 8, seed=5, checked={}, recurrent_rnd=True)
+    with (
+        patch("rewardcheck.rsl_rl.version", return_value="6.2.0"),
+        pytest.raises(ValueError, match="6.1.0"),
+    ):
+        make_runner(2, 8, seed=5, checked={})
+
+
+def test_ppo_missing_rollout_evidence_blocks_only_in_strict_mode():
+    from rewardcheck import RewardCheckError
+
+    alg = make_runner(2, 8, seed=5, checked={"rewardcheck_strict": True}).alg
+    with pytest.raises(RewardCheckError, match="incomplete rollout"):
+        alg.update()
+    assert alg.report.status == "UNKNOWN" and not alg._rows
+
+
+def test_ppo_failed_capture_in_observe_does_not_hide_training_errors(capsys):
+    from rsl_rl.algorithms import PPO
+
+    runner = make_runner(2, 8, seed=5, checked={})
+    with patch.object(
+        runner.alg.critic, "register_forward_hook", side_effect=ValueError("private")
+    ):
+        runner.learn(1)
+    assert runner.alg.report.status == "ERROR"
+    assert "private" not in capsys.readouterr().err
+    assert not runner.alg._rows
+
+    runner = make_runner(2, 8, seed=5, checked={})
+    with (
+        patch.object(PPO, "compute_returns", side_effect=ValueError("training failed")),
+        pytest.raises(ValueError, match="training failed"),
+    ):
+        runner.learn(1)
+    assert runner.alg.report is None and not runner.alg.critic._forward_hooks
+
+
+@pytest.mark.parametrize("flag", [1, -1, 0.5, float("inf"), float("nan")])
+def test_invalid_timeout_cannot_pass_even_if_ppo_folds_it_into_rewards(flag):
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(2, 8, seed=5, checked={"rewardcheck_strict": True})
+    alg = runner.alg
+    process = alg.process_env_step
+
+    def invalid(obs, rewards, dones, extras):
+        flags = extras["time_outs"].clone()
+        if alg.storage.step == 0:  # neither environment ended
+            flags[1] = flag
+        return process(obs, rewards, dones, {**extras, "time_outs": flags})
+
+    with patch.object(alg, "process_env_step", invalid), pytest.raises(RewardCheckError):
+        runner.learn(1)
+    assert alg.report.status == "FAIL"
+    assert ("time_outs", "env=1 t=0") in [(f.check, f.position) for f in alg.report.findings]
+
+
+def test_half_precision_in_one_ppo_step_does_not_disappear_on_stack():
+    runner = make_runner(2, 8, seed=14, checked={})
+    step = runner.env.step
+
+    def cast(actions):
+        obs, rewards, dones, extras = step(actions)
+        if runner.env.t == 1:
+            rewards = rewards.half()
+        return obs, rewards, dones, extras
+
+    with patch.object(runner.env, "step", cast):
+        runner.learn(1)
+    assert runner.alg.report.status == "UNKNOWN"
+    assert "float16" in str(runner.alg.report)
+
+
+def test_unidentified_final_critic_call_keeps_independent_contradictions():
+    from rsl_rl.algorithms import PPO
+
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(2, 8, seed=4, checked={"rewardcheck_strict": True})
+    original = PPO.compute_returns
+
+    def changed(self, obs):
+        original(self, obs)
+        self.critic(obs)
+        self.storage.rewards[4, 1] += 1
+
+    with patch.object(PPO, "compute_returns", changed), pytest.raises(RewardCheckError):
+        runner.learn(1)
+    statuses = {(f.check, f.status) for f in runner.alg.report.findings}
+    assert {("bootstrap", "UNKNOWN"), ("reward_sum", "FAIL")} <= statuses
+
+
+def test_failed_sensor_snapshot_stops_collecting_and_clears_existing_copies():
+    runner = make_runner(2, 8, seed=2, checked={})
+    alg = runner.alg
+    alg._fields += ("missing",)
+    runner.learn(2)
+    assert alg.report.status == "ERROR" and not alg._rows
+
+
+def test_observation_capture_budget_and_sampling_scope():
+    import torch
+
+    from rewardcheck.rsl_rl import CheckedPPO
+
+    runner = make_runner(20, 8, seed=17, checked={})
+    alg = runner.alg
+    st = alg.storage
+    st.observations["image"] = torch.zeros(1).expand(8, 20, 2**19)
+    with patch.object(alg.actor, "obs_groups", ["image"]):
+        assert not CheckedPPO(alg.actor, alg.critic, st)._fields
+    del st.observations["image"]
+    compute = alg.compute_returns
+
+    def outside_sample(obs):
+        compute(obs)
+        st.rewards[1, 16] += 0.5
+
+    with patch.object(alg, "compute_returns", outside_sample):
+        runner.learn(1)
+    assert alg.report.ok and "envs=16/20" in alg.report.boundary
