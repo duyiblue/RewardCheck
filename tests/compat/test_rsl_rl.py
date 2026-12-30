@@ -434,6 +434,7 @@ def test_live_first_ppo_update_has_no_extra_step_forward_or_rng_draw(capsys):
         "observations",
         "values",
         "dones",
+        "time_outs",
         "reward_sum",
         "gae_local",
     }
@@ -505,6 +506,7 @@ def test_strict_ppo_blocks_internally_consistent_storage_faults_before_update(dr
     expected = ("reward_sum", "env=1 t=5") if drop == "time_outs" else ("dones", "env=0 t=6")
     assert failed == [expected]
     assert any(f.check == "gae_local" and f.status == "PASS" for f in alg.report.findings)
+    assert alg.report.coverage["timeouts"] != "PASS"
 
 
 @pytest.mark.parametrize(
@@ -538,7 +540,7 @@ def test_observe_ppo_reads_storage_after_returns_and_keeps_training(fault, check
 
 
 @pytest.mark.parametrize("signals", ["absent", "sparse", "zero"])
-def test_timeout_summary_only_counts_declared_events(signals):
+def test_timeout_summary_only_counts_declared_events(signals, capsys):
     runner = make_runner(2, 8, seed=13, checked={"rewardcheck_strict": True})
     step = runner.env.step
 
@@ -556,6 +558,8 @@ def test_timeout_summary_only_counts_declared_events(signals):
     assert report.ok, report
     count = {"absent": "unreported", "sparse": "1", "zero": "0"}[signals]
     assert f"declared_timeouts={count}" in report.boundary
+    assert report.coverage["timeouts"] == ("PASS" if signals == "sparse" else "UNKNOWN")
+    assert f"observations=PASS timeouts={report.coverage['timeouts']}" in capsys.readouterr().out
 
 
 def test_ppo_refuses_unsupported_configuration():
@@ -692,3 +696,150 @@ def test_observation_capture_budget_and_sampling_scope():
     with patch.object(alg, "compute_returns", outside_sample):
         runner.learn(1)
     assert alg.report.ok and "envs=16/20" in alg.report.boundary
+
+
+@pytest.mark.parametrize("envs", [1, 2, 20])
+def test_strict_timeout_requires_actual_compensation_for_the_right_environment(envs):
+    import torch
+
+    runner = make_runner(
+        envs,
+        4,
+        seed=5,
+        checked={"rewardcheck_strict": True, "rewardcheck_require": ["timeouts"]},
+    )
+    step = runner.env.step
+    expected = []
+
+    def simultaneous(actions):
+        obs, reward, done, extras = step(actions)
+        # Every episode ends, but only env 0 should receive a bootstrap reward.
+        done.fill_(1)
+        flags = torch.arange(envs) == 0
+        corrected = reward.clone()
+        corrected[0] += runner.alg.gamma * runner.alg.transition.values[0, 0]
+        expected.append(corrected)
+        return obs, reward, done, {**extras, "time_outs": flags}
+
+    with patch.object(runner.env, "step", simultaneous):
+        runner.learn(1)
+    assert torch.equal(torch.stack(expected), runner.alg.storage.rewards[..., 0])
+    assert runner.alg.report.coverage["timeouts"] == "PASS"
+    assert runner.alg.report.ok
+
+
+@pytest.mark.parametrize(
+    "envs,shape", [(2, (1,)), (2, ()), (2, None), (2, (2, 1)), (20, (16,)), (20, (21,))]
+)
+def test_strict_refuses_incomplete_timeout_vectors_before_broadcast_or_sampling(envs, shape):
+    import torch
+
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(envs, 4, seed=5, checked={"rewardcheck_strict": True})
+    step = runner.env.step
+    attempted = []
+    before = digest(runner)
+
+    def incomplete(actions):
+        obs, reward, done, extras = step(actions)
+        done.fill_(1)
+        # The first case used to credit *both* environments with a single timeout.
+        extras["time_outs"] = None if shape is None else torch.ones(shape, dtype=torch.bool)
+        return obs, reward, done, extras
+
+    with (
+        patch.object(runner.env, "step", incomplete),
+        runner.alg.optimizer.register_step_pre_hook(lambda *args: attempted.append(1)),
+        pytest.raises(RewardCheckError, match="time_outs.*shape"),
+    ):
+        runner.learn(1)
+    assert not attempted and digest(runner) == before
+    assert runner.alg.report.status == "FAIL" and not runner.alg._rows
+    assert runner.alg.report.coverage["timeouts"] == "FAIL"
+
+
+@pytest.mark.parametrize("field", ["dones", "rewards"])
+def test_strict_rejects_incomplete_vec_env_inputs(field):
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(20, 4, seed=5, checked={"rewardcheck_strict": True})
+    step = runner.env.step
+
+    def short(actions):
+        obs, rewards, dones, extras = step(actions)
+        if field == "dones":
+            dones = dones[:16]
+        else:
+            rewards = rewards[:16]
+        return obs, rewards, dones, extras
+
+    with patch.object(runner.env, "step", short), pytest.raises(RewardCheckError, match=field):
+        runner.learn(1)
+    key = "dones" if field == "dones" else "reward_sum"
+    assert runner.alg.report.coverage[key] == "FAIL"
+
+
+@pytest.mark.parametrize(
+    "field,key",
+    [
+        ("returns", "returns"),
+        ("actions", "policy_inputs"),
+        ("actions_log_prob", "policy_inputs"),
+        ("advantages", "policy_inputs"),
+        ("observations", "observations"),
+    ],
+)
+def test_strict_checks_storage_layout_outside_sample(field, key):
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(20, 4, seed=5, checked={"rewardcheck_strict": True})
+    alg = runner.alg
+    compute = alg.compute_returns
+
+    def incomplete(obs):
+        compute(obs)
+        setattr(alg.storage, field, getattr(alg.storage, field)[:, :16])
+
+    with (
+        patch.object(alg, "compute_returns", incomplete),
+        pytest.raises(RewardCheckError, match=field),
+    ):
+        runner.learn(1)
+    assert alg.report.coverage[key] == "FAIL"
+
+
+@pytest.mark.parametrize("gamma", [0.0, 1e-15])
+def test_required_timeout_without_resolvable_compensation_does_not_authorize_update(gamma):
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(
+        2,
+        8,
+        seed=5,
+        checked={"rewardcheck_strict": True, "rewardcheck_require": ("timeouts",), "gamma": gamma},
+    )
+    attempted = []
+    with (
+        runner.alg.optimizer.register_step_pre_hook(lambda *args: attempted.append(1)),
+        pytest.raises(RewardCheckError),
+    ):
+        runner.learn(1)
+    assert not attempted and "declared_timeouts=1" in runner.alg.report.boundary
+    assert runner.alg.report.coverage["timeouts"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("key", ["observations", "timeouts"])
+def test_ppo_required_but_unobserved_coverage_blocks_first_update(key):
+    from rewardcheck import RewardCheckError
+
+    runner = make_runner(
+        2, 4, seed=5, checked={"rewardcheck_strict": True, "rewardcheck_require": [key]}
+    )
+    runner.alg._fields = ()  # no actor snapshot, and neither environment reaches a timeout
+    with pytest.raises(RewardCheckError, match=key):
+        runner.learn(1)
+    report = runner.alg.report
+    assert report.status == "UNKNOWN" and report.coverage["policy_inputs"] == "PASS"
+    assert report.coverage["observations"] == "NOT_CHECKED"
+    assert report.coverage["timeouts"] == "UNKNOWN"

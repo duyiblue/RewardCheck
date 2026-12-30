@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Collection
 from importlib.metadata import version
 from typing import Any
 
@@ -11,8 +12,16 @@ from rsl_rl.algorithms import PPO
 from rsl_rl.models import MLPModel
 
 from . import gae, terms
-from ._live import LiveCheck
+from ._live import LiveCheck, RolloutReport
 from .report import Finding, Report
+
+
+def _shape_error(name: str, actual: Any, expected: Any, position: str = "") -> Finding:
+    check = {"rewards": "reward_sum", "returns": "gae_input"}.get(name, name)
+    if name.startswith("obs:"):
+        check = "observations"
+    reason = f"{name} expected tensor shape {expected}, got {actual}"
+    return Finding("FAIL", check, position, reason=reason)
 
 
 def _compare(name: str, entry: Any, stored: Any, field: str = "") -> Finding:
@@ -33,12 +42,19 @@ class CheckedPPO(PPO):  # type: ignore[misc]
 
     Observe up to 16 complete environments. Set algorithm.rewardcheck_strict
     to True to block the first update unless all observed checks pass.
+    Set algorithm.rewardcheck_require to a list of mandatory coverage names.
     """
 
-    def __init__(self, *args: Any, rewardcheck_strict: bool = False, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        rewardcheck_strict: bool = False,
+        rewardcheck_require: Collection[str] = (),
+        **kwargs: Any,
+    ) -> None:
         if version("rsl-rl-lib") != "6.1.0":
             raise ValueError("CheckedPPO requires rsl-rl-lib 6.1.0")
-        self._check = LiveCheck("RSL-RL", strict=rewardcheck_strict)
+        self._check = LiveCheck("RSL-RL", strict=rewardcheck_strict, require=rewardcheck_require)
         super().__init__(*args, **kwargs)
         if (
             self.is_multi_gpu
@@ -52,7 +68,7 @@ class CheckedPPO(PPO):  # type: ignore[misc]
             )
         st = self.storage
         self._envs = min(16, st.num_envs)
-        self._settings = (id(st), st.num_transitions_per_env, self.gamma, self.lam)
+        self._settings = (id(st), st.num_transitions_per_env, st.num_envs, self.gamma, self.lam)
         self._rows: dict[str, list[Any]] = defaultdict(list)
         # Avoid retaining images or unbounded custom inputs during a long rollout.
         self._fields = (
@@ -61,9 +77,23 @@ class CheckedPPO(PPO):  # type: ignore[misc]
         fields = [st.observations[key][:, : self._envs] for key in self._fields]
         if any(v.ndim != 3 for v in fields) or sum(v.nbytes for v in fields) > 16 * 2**20:
             self._fields = ()
+        # VecEnv.step returns a vector per field. Check all environments before
+        # slicing so a singleton timeout cannot broadcast into a second reward.
+        size = st.num_envs
+        self._shapes = {
+            "rewards": (size,),
+            "dones": (size,),
+            "time_outs": (size,),
+            "actions_log_prob": (size,),
+            "actions": (size, *st.actions_shape),
+            "values": (size, 1),
+            "bootstrap": (size, 1),
+            "advantages": (st.num_transitions_per_env, size, 1),
+            **{f"obs:{key}": tuple(st.observations[key].shape[1:]) for key in self._fields},
+        }
 
     @property
-    def report(self) -> Report | None:
+    def report(self) -> RolloutReport | None:
         """The first rollout's result, or None until the check runs."""
         return self._check.report
 
@@ -73,13 +103,22 @@ class CheckedPPO(PPO):  # type: ignore[misc]
         super().compile(mode)
 
     def _freeze(self, name: str, value: Any, *, time_major: bool = False) -> None:
+        if not self._check.pending:
+            return
         try:
-            if self._check.pending:
+            expected = self._shapes[name]
+            shape = tuple(value.shape) if isinstance(value, torch.Tensor) else None
+            if shape == expected:
                 sample = value[:, : self._envs] if time_major else value[: self._envs]
                 self._rows[name].append(sample.detach().clone())
+                return
         except Exception as exc:  # noqa: BLE001 - isolate snapshot errors from training
             self._rows.clear()
             self._check.error(exc)
+            return
+        self._rows.clear()
+        issue = _shape_error(name, shape, expected, f"t={self.storage.step}")
+        self._check.run(lambda: Report((issue,), "6.1.0 PPO rollout=1 before update"))
 
     def act(self, obs: Any) -> Any:
         actions = super().act(obs)
@@ -129,7 +168,7 @@ class CheckedPPO(PPO):  # type: ignore[misc]
         targets_at_compute = rows.pop("advantages", [])
         required = {"actions", "actions_log_prob", "values", "dones", "rewards", "time_outs"}
         if (
-            (id(st), steps, self.gamma, self.lam) != self._settings
+            (id(st), steps, st.num_envs, self.gamma, self.lam) != self._settings
             or st.step != steps
             or not required <= rows.keys()
             or any(len(column) != steps for column in rows.values())
@@ -138,19 +177,25 @@ class CheckedPPO(PPO):  # type: ignore[misc]
                 "UNKNOWN", "rollout", reason="incomplete rollout or changed PPO settings"
             )
             return Report((issue,), scope)
+        for name in sorted((required - {"time_outs"}) | {"returns", "advantages"}):
+            shape = self._shapes["actions"] if name == "actions" else self._shapes["values"]
+            actual = tuple(getattr(st, name).shape)
+            if actual != (steps, *shape):
+                return Report((_shape_error(name, actual, (steps, *shape)),), scope)
+        for key in self._fields:
+            shape = (steps, *self._shapes[f"obs:{key}"])
+            actual = tuple(st.observations[key].shape)
+            if actual != shape:
+                return Report((_shape_error(f"obs:{key}", actual, shape),), scope)
         times = rows.pop("time_outs")
         raw = rows.pop("rewards")
         entry = {key: torch.stack(column) for key, column in rows.items()}
-        done = entry["dones"].reshape(steps, n)
+        done = entry["dones"]
         checks = [
             _compare("dones", done, st.dones[:, :n, 0]),
             _compare("values", entry["values"], st.values[:, :n]),
             _compare("actions", entry["actions"], st.actions[:, :n]),
-            _compare(
-                "actions_log_prob",
-                entry["actions_log_prob"].reshape(steps, n),
-                st.actions_log_prob[:, :n, 0],
-            ),
+            _compare("actions_log_prob", entry["actions_log_prob"], st.actions_log_prob[:, :n, 0]),
         ]
         if len(targets_at_compute) == 1:
             checks.append(_compare("advantages", targets_at_compute[0], st.advantages[:, :n]))
@@ -163,7 +208,9 @@ class CheckedPPO(PPO):  # type: ignore[misc]
                 _compare("observations", entry[f"obs:{key}"], st.observations[key][:, :n], key)
             )
         # Stacking mixed dtypes would silently promote low-precision rewards.
-        parts = {"env": torch.stack(raw) if len({row.dtype for row in raw}) == 1 else raw}
+        parts: dict[str, Any] = {
+            "env": torch.stack(raw) if len({row.dtype for row in raw}) == 1 else raw
+        }
         events = "unreported"
         # Some environments only supply the key on steps with a timeout.
         first = next((row for row in times if row is not None), None)
@@ -190,6 +237,17 @@ class CheckedPPO(PPO):  # type: ignore[misc]
                 events = str(flags.count_nonzero().item())
         rewards = st.rewards[:, :n]
         total = terms.check_arrays(terms=parts, rewards=rewards)
+        # A declared event only exercises compensation when the adjustment
+        # would be detectable above the sum check's numerical tolerance.
+        if (
+            "timeout" in parts
+            and events != "invalid"
+            and total.ok
+            and all(f.status == "PASS" for f in checks if f.check in ("dones", "values"))
+        ):
+            threshold = torch.tensor(total.tolerance, dtype=torch.float64, device="cpu")
+            if (parts["timeout"].abs().cpu() > threshold).any():
+                checks.append(Finding("PASS", "time_outs", reason="timeout compensation verified"))
         if len(bootstrap) != 1:
             checks.append(Finding("UNKNOWN", "bootstrap", reason="expected one final critic call"))
         targets = gae.check_arrays(
