@@ -1,0 +1,15 @@
+# Insert after returns = advantages + values, before flattening the rollout.
+if global_step == args.batch_size:
+    from rewardcheck.gae import check_arrays
+
+    report = check_arrays(
+        rewards=rewards,
+        values=values,
+        advantages=advantages,
+        episode_starts=dones, last_dones=next_done,
+        last_values=next_value,
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
+    )
+    report.assert_ok()
+    print(f"RewardCheck {report.status} [{report.boundary}]")
