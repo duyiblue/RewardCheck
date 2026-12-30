@@ -41,13 +41,21 @@ class Report:
         ranks = [_ORDER.index(f.status) if f.status in _ORDER else 0 for f in self.findings]
         return _ORDER[min(ranks)] if ranks else "UNKNOWN"
 
+    def _check_status(self, name: str) -> str:
+        group = tuple(f for f in self.findings if f.check == name)
+        return Report(group).status if group else "NOT_CHECKED"
+
     @property
     def ok(self) -> bool:
         return self.status == "PASS"
 
     def __str__(self) -> str:
         shown = [f for f in self.findings if f.status != "PASS"] or list(self.findings)
-        lines = [f"{self.status} [{self.boundary}]", *(f"  {f}" for f in shown[:SHOWN])]
+        status = self.status
+        if len(shown) > SHOWN:
+            # Keep the decisive error visible even after thousands of missing labels.
+            shown.sort(key=lambda f: f.status != status)
+        lines = [f"{status} [{self.boundary}]", *(f"  {f}" for f in shown[:SHOWN])]
         if len(shown) > SHOWN:
             lines.append(f"  ... {len(shown) - SHOWN} more")
         if self.note:

@@ -29,7 +29,7 @@ def main(lane):
         run("mypy")
         root = Path("src/rewardcheck")
         # Keep the trainer checks and the optional parity subsystem on separate budgets.
-        for name, limit in (("core and CLI", 2100), ("parity", 4150)):
+        for name, limit in (("core and CLI", 3550), ("parity", 4150)):
             files = [
                 p
                 for p in root.rglob("*.py")

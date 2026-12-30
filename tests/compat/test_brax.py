@@ -63,3 +63,47 @@ def test_the_policy_advantage_is_a_different_quantity():
     report = check(data, advantages=advantages)
     assert report.status == "FAIL"
     assert sum(f.status == "FAIL" for f in report.findings) > T * N // 2
+
+
+def test_fixed_rollout_removal_matches_brax_even_at_truncations():
+    import jax.numpy as jnp
+    import numpy as np
+    from brax.training.agents.ppo.losses import compute_gae
+
+    from rewardcheck import sensitivity
+
+    raw, _, _ = batch(19)
+    data = {k: jnp.asarray(v) for k, v in raw.items()}
+    tracking = data.pop("rewards")
+    cost = -0.02 * jnp.square(data["values"])
+    total = tracking + cost
+
+    def targets(reward):
+        vs, _ = compute_gae(
+            truncation=data["truncated"],
+            termination=data["terminated"],
+            rewards=reward,
+            values=data["values"],
+            bootstrap_value=data["last_values"],
+            lambda_=L,
+            discount=G,
+        )
+        return vs
+
+    original = targets(total)
+    effect = sensitivity.check_arrays(
+        **data,
+        rewards=total,
+        terms={"tracking": tracking, "cost": cost},
+        returns=original,
+        gamma=G,
+        gae_lambda=L,
+        truncation="zero",
+    )
+    assert effect.ok, effect
+    cut = np.asarray(data["truncated"], dtype=bool)
+    assert cut.any()
+    for name, remaining in (("tracking", cost), ("cost", tracking)):
+        observed = np.asarray(effect.metrics[name].delta)
+        np.testing.assert_allclose(observed, original - targets(remaining), atol=1e-5, rtol=0)
+        assert np.all(observed[cut] == 0)

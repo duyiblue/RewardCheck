@@ -2,14 +2,15 @@
 
 [Quickstart](../README.md#quickstart) · [Trainer examples](README.md) · [Engine and trainer parity](parity.md) · [How the checks work](how-it-works.md) · [Validation](validation/README.md) · [Run the upstream tests](../CONTRIBUTING.md#check-against-upstream-code)
 
-Choose the check by how your trainer computes advantages. A single trainer can use both.
+Choose the check by what you can record. A single trainer can use several checks.
 
+- [Reward terms and parallel rollouts](robotics.md) check additive totals, observations and loss samples. The guide includes SB3, RSL-RL, Brax, MuJoCo and CUDA examples.
 - [GAE and λ-returns](#advantages-from-a-value-function) use rewards and a value estimate at each step.
 - [Group baselines](#advantages-from-a-group-baseline) compare each sample's score with the scores of its peers.
 - [Log probabilities](#log-probabilities-from-engine-and-trainer) compare an inference engine with the trainer that learns from its tokens.
 - [Read a finding](#reading-the-result) or [check the limits](#not-covered) before changing your training loop.
 
-Capture a batch before the trainer standardizes, rescales or overwrites advantages. Both checks run in plain Python and accept lists, NumPy and JAX arrays, and Torch tensors on CPU, MPS or CUDA. Host comparison can synchronize the device and uses memory proportional to batch size.
+Capture a batch before the trainer standardizes, rescales or overwrites advantages. The array checks run in plain Python and accept lists, NumPy and JAX arrays, and Torch tensors on CPU, MPS or CUDA. Host comparison can synchronize the device and uses memory proportional to batch size.
 
 ## Advantages from a value function
 

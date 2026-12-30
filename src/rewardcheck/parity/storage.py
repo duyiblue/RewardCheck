@@ -11,7 +11,7 @@ from dataclasses import asdict, fields, replace
 from pathlib import Path
 from typing import Any
 
-from ..gae import _is_num, _plain
+from .._arrays import _is_num, _plain
 from ..report import Finding
 from .capture import Evidence, Row, Trace, _row, _trace, _unknown, job_differs, place
 from .correction import fits, in_order

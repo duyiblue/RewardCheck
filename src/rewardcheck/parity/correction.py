@@ -7,7 +7,7 @@ import struct
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal
 
-from ..gae import _cell_problem, _coarse, _finite, _is_num, _plain
+from .._arrays import _cell_problem, _coarse, _finite, _is_num, _plain
 from ..report import Finding, Report
 from .capture import Trace, place
 from .triage import is_score

@@ -16,7 +16,7 @@ from itertools import takewhile
 from numbers import Integral
 from typing import Any
 
-from ..gae import _cells, _coarse, _finite, _is_num, _plain
+from .._arrays import _cells, _coarse, _finite, _is_num, _plain
 from ..report import Finding
 
 # Old-policy scores: a separate pass over frozen weights, or a training forward that ran before
@@ -845,7 +845,7 @@ def _near(x: float, y: Any) -> bool:
 def _steps(train: Mapping[str, Any]) -> set[int]:
     """Optimizer steps per rollout. slime schedules one num_microbatches entry for each."""
     counts = [_plain(shard.get("num_microbatches")) for shard in train.get("dp_shards") or ()]
-    return {len(count) if isinstance(count, list) else 0 for count in counts}
+    return {len(count) if isinstance(count, (list, tuple)) else 0 for count in counts}
 
 
 def _contradictions(evidence: Evidence, revisions: set[str], steps: set[int]) -> list[Finding]:

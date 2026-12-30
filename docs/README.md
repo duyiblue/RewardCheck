@@ -1,6 +1,6 @@
 # Test a trainer before the first update
 
-[Array quickstart](../README.md#quickstart) · [Framework mappings](frameworks.md) · [Engine and trainer parity](parity.md) · [How it works](how-it-works.md) · [Validation](validation/README.md) · [CPU timings](benchmarks/README.md)
+[Array quickstart](../README.md#quickstart) · [Framework mappings](frameworks.md) · [Robot rollouts](robotics.md) · [Engine and trainer parity](parity.md) · [How it works](how-it-works.md) · [Validation](validation/README.md) · [CPU timings](benchmarks/README.md)
 
 Start with the trainer you use. Each example introduces a bug, checks where it appears and verifies the fix on two inputs. **A passing pytest run prints a deliberate FAIL.** Remove `-s` to hide the reports.
 

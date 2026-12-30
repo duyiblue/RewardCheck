@@ -13,6 +13,11 @@ import importlib.util as util
 import sys
 from pathlib import Path
 import rewardcheck, rewardcheck.cli, rewardcheck.parity, rewardcheck.sb3, rewardcheck.trl
+from rewardcheck import rollout, sensitivity, terms
+assert terms.check_arrays(terms={"a": [1], "b": [-1]}, rewards=[0]).ok
+assert rollout.check_padding([1, 0], lengths=[1]).ok
+assert sensitivity.check_arrays(terms={"a": [1]}, rewards=[1], values=[0], advantages=[1],
+                                dones=[1], gamma=1, gae_lambda=1).ok
 assert Path(rewardcheck.__file__).is_relative_to(sys.prefix)
 assert all('extra ==' in req for req in md.requires('rewardcheck') or ())
 for name in ('torch', 'stable_baselines3', 'trl', 'transformers'):
@@ -22,9 +27,11 @@ for name in ('torch', 'stable_baselines3', 'trl', 'transformers'):
 
 def check(file):
     readme = Path("README.md").read_bytes()
+    fixture = "rewardcheck/parity/qwen.json"
     if file.suffix == ".whl":
         with zipfile.ZipFile(file) as wheel:
             paths = wheel.namelist()
+            demo = wheel.read(fixture)
             (meta,) = (p for p in paths if p.endswith(".dist-info/METADATA"))
             info = meta.removesuffix("METADATA")
             metadata = wheel.read(meta)
@@ -33,9 +40,11 @@ def check(file):
         with tarfile.open(file) as sdist:
             root = file.name.removesuffix(".tar.gz")
             paths = [path.split("/", 1)[-1] for path in sdist.getnames()]
+            demo = sdist.extractfile(f"{root}/src/{fixture}").read()
             metadata = sdist.extractfile(f"{root}/PKG-INFO").read()
             license_text = sdist.extractfile(f"{root}/LICENSE").read()
             assert sdist.extractfile(f"{root}/README.md").read() == readme
+    assert demo == Path("src", fixture).read_bytes()
     assert license_text == Path("LICENSE").read_bytes()
     headers = message_from_string(metadata.decode("utf-8"))
     assert headers["License-Expression"] == "Apache-2.0"
@@ -46,7 +55,7 @@ def check(file):
     assert {p.removeprefix("src/") for p in paths if p.endswith(".py")} == expected
     for path in paths:
         if path.startswith(("rewardcheck/", "src/rewardcheck/")):
-            assert path.endswith(".py")
+            assert path.endswith(".py") or path.removeprefix("src/") == fixture
         elif file.suffix == ".whl":
             assert path.startswith(info)
         else:
