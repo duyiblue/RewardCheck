@@ -1,14 +1,29 @@
-"""Check the first rollout of a disposable SB3 on-policy model."""
+"""SB3 live first-rollout check and isolated on-policy preflight."""
 
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ._state import preserve_state
 from .gae import check_arrays
 from .report import Finding, Report, debugging
+
+if TYPE_CHECKING:
+    from ._sb3_live import FirstRollout
+
+__all__ = ["TESTED", "FirstRollout", "check_gae"]
+
+
+def __getattr__(name: str) -> Any:
+    # Import the native callback base only when the live adapter is requested.
+    if name == "FirstRollout":
+        from ._sb3_live import FirstRollout
+
+        return FirstRollout
+    raise AttributeError(name)
+
 
 # Releases on which the SB3 lane ran. Other releases still run and the report says so.
 TESTED = (
@@ -177,6 +192,8 @@ def _snapshot(
     buffer: Any,
     settings: tuple[Any, ...],
     calls: list[tuple[list[float], list[bool]]],
+    *,
+    extra_checks: Callable[[Any], tuple[Finding, ...]] | None = None,
 ) -> Report:
     if model.get_env() is not env or settings != (
         model.gamma,
@@ -192,7 +209,7 @@ def _snapshot(
     if not calls:
         return _stop("the advantage computation was not observed", "UNKNOWN")
     last_values, last_dones = calls[-1]
-    return check_arrays(
+    raw = check_arrays(
         rewards=buffer.rewards,
         values=buffer.values,
         advantages=buffer.advantages,
@@ -203,3 +220,6 @@ def _snapshot(
         gae_lambda=float(model.gae_lambda),
         source="SB3 rollout end",
     )
+    if extra_checks is None:
+        return raw
+    return Report((*raw.findings, *extra_checks(buffer)), raw.boundary, raw.note)
