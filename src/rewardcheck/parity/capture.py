@@ -16,7 +16,7 @@ from itertools import takewhile
 from numbers import Integral
 from typing import Any
 
-from ..gae import _cells, _coarse, _finite, _is_num, _plain
+from .._arrays import _cells, _coarse, _finite, _is_num, _plain
 from ..report import Finding
 
 # Old-policy scores: a separate pass over frozen weights, or a training forward that ran before

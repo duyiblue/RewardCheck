@@ -451,7 +451,7 @@ def check_arrays(
     1e-9 in OpenRLHF. A group of one has zero advantage, or the raw score with singleton="raw"
     (verl).
     """
-    from .gae import _cell_problem, _cells, _coarse, _finite, _is_num, _plain, _shape
+    from ._arrays import _cell_problem, _cells, _coarse, _finite, _is_num, _plain, _shape
 
     def unknown(reason: str) -> Report:
         return Report((Finding("UNKNOWN", "group_input", reason=reason),), "group baseline")

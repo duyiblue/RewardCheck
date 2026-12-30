@@ -13,7 +13,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any, TypeGuard
 
-from ..gae import _is_num
+from .._arrays import _is_num
 from ..report import Finding, Report, debugging
 from .capture import OWN, START, Row, Trace, by_name, effective, layers_of, place, setting
 from .compare import Gate, Result, check, untested

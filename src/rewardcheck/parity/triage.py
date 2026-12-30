@@ -11,7 +11,7 @@ from functools import partial
 from itertools import product
 from typing import Any, NamedTuple
 
-from ..gae import _is_num, _plain
+from .._arrays import _is_num, _plain
 from ..report import Finding
 from .capture import Row, Trace, place
 
