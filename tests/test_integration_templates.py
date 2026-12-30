@@ -60,7 +60,7 @@ def test_missing_payment_fails_even_when_the_total_matches(tmp_path):
 
 
 @pytest.mark.sb3
-def test_late_bonus_in_the_project_callback_fails(tmp_path):
+def test_sb3_template_checks_gae_and_the_inputs_consumed_by_training(tmp_path):
     project = tmp_path, "sb3_preflight.py", "training"
     code = """
         from stable_baselines3 import PPO
@@ -82,6 +82,9 @@ def test_late_bonus_in_the_project_callback_fails(tmp_path):
     run(*project, code)
     late = code.replace("pass", "self.model.rollout_buffer.rewards[3, 0] += 0.5")
     run(*project, late, "FAIL gae_local env=0 t=3")
+    for name in ("returns", "actions", "log_probs"):
+        edit = f"self.model.rollout_buffer.{name}[3, 0] = float('nan')"
+        run(*project, code.replace("pass", edit), f"FAIL {name} env=0 t=3")
 
 
 @pytest.mark.trl
