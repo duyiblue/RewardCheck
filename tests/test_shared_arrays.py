@@ -149,3 +149,57 @@ def test_shared_storage_prevents_a_pass_but_does_not_hide_a_conflict():
         terms.check_arrays(terms={"x": [1, 1]}, rewards=[1, 1], payments={"x": invalid}).status
         == "UNKNOWN"
     )
+
+
+@pytest.mark.sb3
+def test_object_array_shallow_copy_is_not_an_independent_snapshot():
+    from copy import deepcopy
+
+    import numpy as np
+
+    a = np.empty(2, dtype=object)
+    a[:] = [[1.0, 2.0], [3.0, 4.0]]
+    b = a.copy()
+    a[0][0] = 6.0
+    assert b[0][0] == 6.0
+    keys = {"actor_ids": [1, 2], "stored_ids": [1, 2]}
+    assert rollout.check_observations(a, b, **keys).status == "UNKNOWN"
+    assert terms.check_arrays(terms={"x": a}, rewards=b).status == "UNKNOWN"
+    assert terms.check_arrays(terms={"x": a}, rewards=deepcopy(b)).ok
+    assert rollout.check_observations(a, deepcopy(b), **keys).ok
+    b[1] = [4.0, 4.0]
+    assert rollout.check_observations(a, b, **keys).status == "FAIL"
+    assert terms.check_arrays(terms={"x": a}, rewards=b).status == "FAIL"
+
+
+@pytest.mark.sb3
+def test_nested_object_columns_preserve_storage_and_precision():
+    import numpy as np
+
+    a = np.empty(2, dtype=object)
+    backing = np.eye(2)
+    a[:] = list(backing)
+    assert _shared(a, backing)
+    assert terms.check_arrays(terms={"x": a}, rewards=backing).status == "UNKNOWN"
+    a[0] = backing[0].astype(">f2")
+    assert terms.check_arrays(terms={"x": a}, rewards=backing.copy()).status == "UNKNOWN"
+
+
+@pytest.mark.sb3
+def test_event_column_must_be_independent_of_the_total_even_for_a_view():
+    import numpy as np
+
+    rewards = np.array([1.0, 0.0])
+    result = terms.check_arrays(
+        terms={"x": rewards.copy()}, rewards=rewards, payments={"x": terms.Payment(rewards.view())}
+    )
+    assert result.coverage == {"sum": "PASS", "payments": "UNKNOWN"}
+
+
+@pytest.mark.sb3
+def test_object_arrays_preserve_tuple_ids_when_materializing_vectors():
+    import numpy as np
+
+    ids = np.empty(2, dtype=object)
+    ids[:] = [(0, 0, 0, t) for t in (11, 12)]
+    assert rollout.check_loss("actor", expected_ids=ids, consumed_ids=ids[::-1]).ok

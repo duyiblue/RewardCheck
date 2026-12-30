@@ -65,6 +65,32 @@ def test_population_statistics_keep_rare_peaks_and_signed_mean():
     assert "2/4" in str(table) and "eps" in str(table)
 
 
+@pytest.mark.parametrize(
+    "amounts, winner",
+    [
+        ((0, 0, 0), None),
+        ((-9, 3, 6), None),
+        ((1.0, -math.nextafter(1.0, 0.0)), 0),
+        ((0.5, -1.0, math.nextafter(0.5, 0.0)), 1),  # rounded sum is exactly 1
+        ((0.5, -1.0, math.nextafter(0.5, 1.0)), None),
+        ((2**53, -(2**53 + 1)), 1),
+        ((-1.7e308, 1e308, -6e307), 0),  # total magnitude exceeds float64
+        ((1.7e308, 1.7e308, 1.7e308), None),
+    ],
+)
+def test_dominant_requires_a_strict_majority_of_absolute_contributions(amounts, winner):
+    stats = terms.describe(terms={str(i): [x] for i, x in enumerate(amounts)})
+    assert [s.dominant for s in stats.values()] == [int(i == winner) for i in range(len(amounts))]
+
+
+def test_appending_unrelated_steps_preserves_dominance_counts():
+    # A peak of 11 used to break the tie at t=0. A larger peak can erase a tiny reward.
+    parts = {"a": [9, 0, 0, 0], "b": [-3, 0, math.ulp(0.0), 0], "c": [6, 11, 0, 1e308]}
+    for stop, expected in enumerate([(0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 2)], start=1):
+        stats = terms.describe(terms={name: v[:stop] for name, v in parts.items()})
+        assert tuple(s.dominant for s in stats.values()) == expected
+
+
 @pytest.mark.parametrize("time_major", [False, True])
 def test_trailing_singleton_masked_nan_and_env_identity(time_major):
     def grid(data):
@@ -353,3 +379,88 @@ def test_partial_columns_use_the_recorded_reward_layout_regardless_of_key_order(
     )
     assert report.coverage == {"sum": "FAIL", "payments": "FAIL"}
     assert not report.totals
+
+
+def test_eligibility_cannot_be_the_measured_total():
+    total = [0, 1]
+    result = terms.check_arrays(
+        terms={"x": [0, 1]}, rewards=total, payments={"x": terms.Payment(total)}
+    )
+    assert result.coverage == {"sum": "PASS", "payments": "UNKNOWN"}
+    assert result.metrics["x"].paid is result.metrics["x"].eligible is None
+    assert terms.check_arrays(
+        terms={"x": [0, 1]}, rewards=total, payments={"x": terms.Payment([0, 1])}
+    ).ok
+
+
+@pytest.mark.sb3
+@pytest.mark.parametrize("dtype", ["<f2", ">f2"])
+def test_half_precision_cannot_prove_a_missing_or_a_successful_payment(dtype):
+    import numpy as np
+
+    source = np.array([1e-8, 1], dtype="f4")
+    recorded = source.astype(dtype)
+    assert recorded.tolist() == [0, 1]
+    rules = {"goal": terms.Payment([1, 1])}
+    assert terms.check_arrays(terms={"goal": source.copy()}, rewards=source, payments=rules).ok
+    low = terms.check_arrays(terms={"goal": recorded}, rewards=source, payments=rules)
+    assert low.coverage == {"sum": "UNKNOWN", "payments": "UNKNOWN"}
+    assert low.metrics["goal"].paid is low.metrics["goal"].eligible is None
+    assert (
+        terms.check_arrays(
+            terms={"goal": recorded[1:]}, rewards=[1], payments={"goal": terms.Payment([1])}
+        ).coverage["payments"]
+        == "UNKNOWN"
+    )
+    assert terms.check_arrays(
+        terms={"goal": source}, rewards=recorded, payments=rules
+    ).coverage == {"sum": "UNKNOWN", "payments": "PASS"}
+
+
+def test_precision_is_per_term_and_does_not_hide_independent_failures():
+    class Half:
+        dtype = "torch.bfloat16"
+
+        def tolist(self):
+            return [0, 0]
+
+    rules = {"bonus": terms.Payment([1, 0]), "goal": terms.Payment([0, 1])}
+    result = terms.check_arrays(
+        terms={"bonus": Half(), "goal": [0, 0]}, rewards=[0, 0], payments=rules
+    )
+    assert result.coverage == {"sum": "UNKNOWN", "payments": "FAIL"}
+    assert [f.position for f in result.findings if f.status == "FAIL"] == ["env=0 t=1"]
+    assert result.metrics["goal"].eligible == 1 and result.metrics["bonus"].eligible is None
+    assert (
+        terms.check_arrays(
+            terms={"bonus": Half()},
+            rewards=[0, 0],
+            payments={"bonus": terms.Payment([float("nan"), 0])},
+        ).coverage["payments"]
+        == "FAIL"
+    )
+
+
+def test_missing_value_does_not_remove_its_column_from_other_dominance_comparisons():
+    table = terms.describe(terms={"a": [3, 0, 0], "b": [6, None, 1], "c": [9, 11, 2]})
+    assert table.findings and "b" not in table
+    # 9 ties, 11 has an unknown competitor, only 2 has a verified majority.
+    assert table["c"].dominant == 1
+
+
+def test_reusing_a_captured_column_does_not_read_it_twice_or_verify_the_event():
+    class Sensor:
+        reads = 0
+
+        def tolist(self):
+            self.reads += 1
+            assert self.reads == 1
+            return [1, 0]
+
+    for same_total in (False, True):
+        term, total = Sensor(), Sensor()
+        event = total if same_total else term
+        check = terms.check_arrays(
+            terms={"goal": term}, rewards=total, payments={"goal": terms.Payment(event)}
+        )
+        assert check.coverage == {"sum": "PASS", "payments": "UNKNOWN"}

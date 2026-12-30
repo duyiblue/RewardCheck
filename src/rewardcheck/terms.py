@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from ._arrays import Grid, _cell_problem, _coarse, _dims, _grid, _plain, _shared
+from ._arrays import Grid, _cell_problem, _coarse, _dims, _grid, _plain, _shared, _snapshot
 from .report import Finding, Report
 
 Spot = tuple[int, int]  # time, environment
@@ -66,22 +66,10 @@ class Table(Mapping[str, Stats]):
         def ratio(x: int | None, n: int | None) -> str:
             return "-" if n is None else f"{x}/{n}"
 
-        lines = [
-            [
-                "term",
-                "mean",
-                "mean abs",
-                "std",
-                "abs share",
-                "active",
-                "eps",
-                "active abs",
-                "peak @ (t,env)",
-                "dominant",
-                "episodes",
-                "paid",
-            ]
-        ]
+        magnitude = ["term", "mean", "mean abs", "std", "abs share"]
+        activity = ["active", "eps", "active abs", "peak @ (t,env)"]
+        counts = ["dominant", "episodes", "paid"]
+        lines = [magnitude + activity + counts]
         for name, s in self.items():
             share = "-" if s.abs_share is None else f"{s.abs_share:.3%}"
             lines.append(
@@ -133,15 +121,22 @@ class Result(Report):
     @property
     def coverage(self) -> dict[str, str]:
         return {
-            name: Report(group).status
-            if (group := tuple(f for f in self.findings if f.check == check))
-            else "NOT_CHECKED"
-            for name, check in (("sum", "reward_sum"), ("payments", "reward_payment"))
+            "sum": self._check_status("reward_sum"),
+            "payments": self._check_status("reward_payment"),
         }
 
 
 def _where(spot: Spot) -> str:
     return f"env={spot[1]} t={spot[0]}"
+
+
+def _dominant(cell: tuple[float, ...]) -> int | None:
+    """Compare exact magnitudes within one step. All denominators are powers of two."""
+    ratios = [abs(x).as_integer_ratio() for x in cell]
+    common = max(d for _, d in ratios)
+    amounts = [n * (common // d) for n, d in ratios]
+    largest = max(amounts)
+    return amounts.index(largest) if 2 * largest > sum(amounts) else None
 
 
 def _unknown(reason: str, check: str = "reward_input") -> Finding:
@@ -165,9 +160,11 @@ class _Batch:
         self.parts: dict[str, Grid] = {}
         self.steps = self.envs = 0
         self.single = isinstance(precision, str) and precision == "float32"
-        self.coarse = self.mask_incomplete = False
-        self.sources = parts
-        self.actual = _plain(rewards)
+        self.coarse: set[str] = set()
+        self.mask_incomplete = False
+        self.sources, self.rewards, self.precision = parts, rewards, precision
+        self.snapshots: dict[int, Any] = {}
+        self.actual = _snapshot(self.snapshots, rewards)
         if (
             not isinstance(parts, Mapping)
             or not parts
@@ -175,7 +172,7 @@ class _Batch:
         ):
             self.problems.append(_unknown("supply at least one named contribution"))
             return
-        raw = {name: _plain(x) for name, x in parts.items()}
+        raw = {name: _snapshot(self.snapshots, x) for name, x in parts.items()}
         if not isinstance(time_major, bool):
             self.problems.append(_unknown("time_major must be boolean"))
             return
@@ -202,7 +199,7 @@ class _Batch:
             return
         for name, x in raw.items():
             if why := _coarse(name, parts[name]):
-                self.coarse = True
+                self.coarse.add(name)
                 self.problems.append(_unknown(why))
             if grid := self.read(name, x, check="reward_sum"):
                 self.parts[name] = grid
@@ -212,7 +209,9 @@ class _Batch:
     ) -> Grid | None:
         grid = _grid(x, self.steps, self.envs, self.time_major)
         if grid is None:
-            self.problems.append(_unknown(f"{name} needs steps={self.steps} envs={self.envs}"))
+            self.problems.append(
+                _unknown(f"{name} needs steps={self.steps} envs={self.envs}", check)
+            )
             return None
         for t, e in self.spots:
             status, why = _cell_problem(grid[t][e], flag)
@@ -261,13 +260,16 @@ class _Batch:
         ):
             self.problems.append(_unknown(f"{name} needs a positive or negative Payment", check))
             return None, None
-        shared = _shared(rule.eligible, self.sources[name])
+        shared = _shared(rule.eligible, (self.sources[name], self.rewards))
         if shared:
             self.problems.append(_unknown(f"{name} needs an independent event capture", check))
         before = len(self.problems)
-        event = self.read(f"{name} eligibility", _plain(rule.eligible), flag=True, check=check)
+        flags = _snapshot(self.snapshots, rule.eligible)
+        event = self.read(f"{name} eligibility", flags, flag=True, check=check)
+        if name in self.coarse:
+            self.problems.append(_unknown(f"{name} needs full precision to verify payment", check))
+            return None, None
         if event is None:
-            self.problems.append(_unknown(f"{name} needs independent event flags", check))
             return None, None
         paid = eligible = 0
         incomplete = self.mask_incomplete
@@ -309,8 +311,9 @@ class _Batch:
             rules = {}
         if isinstance(epsilon, Mapping) and epsilon.keys() - self.parts.keys():
             self.problems.append(_unknown("epsilon names an unrecorded term"))
-        thresholds, payments_seen, values = {}, {}, {}
-        for name, grid in self.parts.items():
+        thresholds, payments_seen = {}, {}
+        columns = {k: [g[t][e] for t, e in self.spots] for k, g in self.parts.items()}
+        for name in columns:
             eps = _plain(epsilon.get(name, 0.0) if isinstance(epsilon, Mapping) else epsilon)
             if _cell_problem(eps, False)[0] or eps < 0:
                 self.problems.append(_unknown(f"{name} needs a finite, nonnegative epsilon"))
@@ -318,17 +321,17 @@ class _Batch:
             thresholds[name] = eps
             if name in rules:
                 payments_seen[name] = self.payment(name, rules[name], eps)
-            # An invalid cell can suppress a statistic, but never a witnessed missed payment.
-            column = [grid[t][e] for t, e in self.spots]
-            if None not in column:
-                values[name] = column
+        # A missing value invalidates its own summary and only that step's majority.
+        cells = zip(*columns.values(), strict=True)
+        dominant = Counter(_dominant(cell) for cell in cells if None not in cell)
+        values = {k: v for k, v in columns.items() if k in thresholds and None not in v}
         # Scale before squaring and summing so large, finite inputs still have usable statistics.
         scale = max((abs(x) for v in values.values() for x in v), default=0) or 1.0
-        mass = [
-            math.fsum(abs(x) / scale for x in cell) for cell in zip(*values.values(), strict=True)
-        ]
-        total = math.fsum(mass)
-        for name, v in values.items():
+        mass = {name: math.fsum(abs(x) / scale for x in v) for name, v in values.items()}
+        total = math.fsum(mass.values())
+        for i, (name, v) in enumerate(columns.items()):
+            if name not in values:
+                continue
             eps = thresholds[name]
             active = [abs(x) for x in v if abs(x) > eps]
             peak = max(range(len(v)), key=lambda i: abs(v[i]))
@@ -345,7 +348,7 @@ class _Batch:
                 mean=mean * local,
                 mean_abs=math.fsum(map(abs, unit)) / len(v) * local,
                 std=min(std, 1.0) * local,
-                abs_share=math.fsum(abs(x) / scale for x in v) / total if total else None,
+                abs_share=mass[name] / total if total else None,
                 peak=abs(v[peak]),
                 peak_at=self.spots[peak],
                 epsilon=eps,
@@ -355,7 +358,7 @@ class _Batch:
                 if active
                 else None,
                 active_peak=max(active, default=None),
-                dominant=sum(2 * abs(x / scale) > m for x, m in zip(v, mass, strict=True)),
+                dominant=dominant[i],
                 episodes_hit=hits if episodes is not None else None,
                 episodes=len(episodes) if episodes is not None else None,
                 paid=paid,
@@ -366,15 +369,14 @@ class _Batch:
         return Table(MappingProxyType(rows), tuple(f for f in self.problems if f.status != "PASS"))
 
     def reconcile(
-        self, rewards: Any, precision: str, resolution: float, unavailable: str
+        self, resolution: float, unavailable: str
     ) -> tuple[list[Finding], Values, Values]:
         check = "reward_sum"
+        rewards, precision = self.rewards, self.precision
         # Always validate the observed column, even when we cannot predict its value.
-        actual = (
-            self.read("rewards", self.actual, check=check)
-            if rewards is not None and self.spots
-            else None
-        )
+        actual = None
+        if self.spots and rewards is not None:
+            actual = self.read("rewards", self.actual, check=check)
         if unavailable:
             return [_unknown(unavailable, check)], (), ()
         resolution = _plain(resolution)
@@ -427,9 +429,43 @@ class _Batch:
                 found.append(Finding("UNKNOWN", check, where, expected, seen, why))
         if self.mask_incomplete:
             found.append(_unknown("some steps have no valid mask", check))
+        if _shared(rewards, tuple(self.sources.values())):
+            found.append(_unknown("record total rewards independently of the contributions", check))
         if not found:
             found.append(Finding("PASS", check, reason=f"{len(self.spots)} additive rewards match"))
         return found, tuple(map(tuple, sums)), tuple(map(tuple, errors))
+
+    def check(
+        self,
+        *,
+        complete: bool,
+        expected_terms: Collection[str] | None,
+        resolution: float,
+        source: str,
+        additive: bool = True,
+        table: Table = Table(MappingProxyType({})),
+    ) -> Result:
+        """Reconcile the snapshot once for both standalone and sensitivity checks."""
+        boundary = f"{source}, additive rewards, {len(self.spots)} valid steps, {self.precision}"
+        why = ""
+        if complete is not True or not self.parts or len(self.parts) != len(self.sources):
+            why = "need the complete set of additive contributions"
+        elif additive is not True:
+            why = "capture a subtotal before clipping or normalization"
+        elif expected_terms is not None and (
+            not isinstance(expected_terms, Collection)
+            or isinstance(expected_terms, str)
+            or not all(isinstance(k, str) for k in expected_terms)
+            or len(expected_terms) != len(self.parts)
+            or set(expected_terms) != self.parts.keys()
+        ):
+            why = "recorded terms differ from expected_terms"
+        elif self.coarse:
+            why = "capture full precision contributions before comparing"
+        findings, totals, tolerance = self.reconcile(resolution, why)
+        return Result(
+            (*self.problems, *findings), boundary, metrics=table, totals=totals, tolerance=tolerance
+        )
 
 
 def describe(
@@ -473,28 +509,11 @@ def check_arrays(
     """
     batch = _Batch(terms, mask, time_major, precision, rewards)
     table = batch.table(epsilon, episode_starts, dones, payments)
-    boundary = f"{source}, additive rewards, {len(batch.spots)} valid steps, {precision}"
-    why = ""
-    if complete is not True or not batch.parts or len(batch.parts) != len(terms):
-        why = "need the complete set of additive contributions"
-    elif additive is not True:
-        why = "capture a subtotal before clipping or normalization"
-    elif expected_terms is not None and (
-        not isinstance(expected_terms, Collection)
-        or isinstance(expected_terms, str)
-        or not all(isinstance(k, str) for k in expected_terms)
-        or len(expected_terms) != len(batch.parts)
-        or set(expected_terms) != batch.parts.keys()
-    ):
-        why = "recorded terms differ from expected_terms"
-    elif batch.coarse:
-        why = "capture full precision contributions before comparing"
-    findings, totals, tolerance = batch.reconcile(rewards, precision, resolution, why)
-    if not why and any(_shared(rewards, x) for x in terms.values()):
-        findings = [f for f in findings if f.status != "PASS"]
-        findings.append(
-            _unknown("record total rewards independently of the contributions", "reward_sum")
-        )
-    return Result(
-        (*batch.problems, *findings), boundary, metrics=table, totals=totals, tolerance=tolerance
+    return batch.check(
+        complete=complete,
+        expected_terms=expected_terms,
+        resolution=resolution,
+        source=source,
+        additive=additive,
+        table=table,
     )
