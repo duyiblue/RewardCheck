@@ -42,17 +42,63 @@ def _plain(x: Any) -> Any:
         return [row.tolist() for row in x.unbind()]
     if hasattr(x, "tolist"):
         # Object arrays can still hold tensors or vectors after the outer conversion.
-        return _plain(x.tolist()) if _objects(x) or not hasattr(x, "dtype") else x.tolist()
+        dtype = getattr(x, "dtype", None)
+        nested = dtype is None or _objects(x) or getattr(dtype, "hasobject", False)
+        return _plain(x.tolist()) if nested else x.tolist()
     if isinstance(x, tuple):  # preserve composite action IDs
         return tuple(map(_plain, x))
     return list(map(_plain, x)) if isinstance(x, list) else x
 
 
-def _snapshot(cache: dict[int, Any], value: Any) -> Any:
+def _half_kind(x: Any) -> str:
+    dtype = getattr(x, "dtype", None)
+    kind = getattr(dtype, "name", None) or str(dtype).rsplit(".", 1)[-1]
+    return kind if "float16" in kind else ""
+
+
+class _Half(float):
+    """A logged value that retains its format through reshaping and masking."""
+
+    __slots__ = ("dtype",)
+    dtype: str
+
+    def half_step(self, delta: float) -> float:
+        """Half the distance to the adjacent value in the direction of the residual."""
+        bits, minimum = (8, -126) if self.dtype == "bfloat16" else (11, -14)
+        if not self:
+            return math.ldexp(1.0, minimum - bits)
+        fraction, exponent = math.frexp(abs(self))
+        # At a power of two, spacing toward zero halves until the subnormal range.
+        if fraction == 0.5 and self * delta < 0:
+            exponent -= 1
+        return math.ldexp(1.0, max(minimum, exponent - 1) - bits)
+
+
+def _logged(x: Any, kind: str = "") -> Any:
+    """Like _plain, retaining precision on each half-precision scalar in mixed logs."""
+    if fields := getattr(getattr(x, "dtype", None), "names", None):
+        return [_logged(v) for v in x] if x.ndim else tuple(_logged(x[k]) for k in fields)
+    if hasattr(x, "tolist"):
+        if _objects(x) or not hasattr(x, "dtype"):
+            return _logged(x.tolist())
+        kind = _half_kind(x)
+        x = _plain(x)
+        if not kind:
+            return x
+    if isinstance(x, (list, tuple)):
+        return [_logged(item, kind) for item in x]
+    if kind and _is_num(x):
+        value = _Half(x)
+        value.dtype = kind
+        return value
+    return x
+
+
+def _snapshot(cache: dict[int, Any], value: Any, *, logged: bool = False) -> Any:
     """Read a column once and retain its source so the object ID stays unique."""
     key = id(value)
     if key not in cache:
-        cache[key] = value, _plain(value)
+        cache[key] = value, _logged(value) if logged else _plain(value)
     return cache[key][1]
 
 
@@ -141,6 +187,11 @@ def _storage(value: Any) -> tuple[set[int], list[tuple[str, _View]]]:
             if _objects(x):
                 for item in x.flat:
                     visit(item)
+            elif fields := getattr(getattr(x, "dtype", None), "names", None):
+                # A structured scalar's flat iterator yields another record of the same dtype.
+                for field in fields:
+                    if x.dtype[field].hasobject:
+                        visit(x[field])
 
     visit(value)
     return mutable, sorted(views)
@@ -170,16 +221,18 @@ def _shared(a: Any, b: Any) -> bool:
 
 def _coarse(name: str, x: Any) -> str:
     """A list of tensor scalars still carries the storage precision of its elements."""
-    if _objects(x):
+    if fields := getattr(getattr(x, "dtype", None), "names", None):
+        x = tuple(x[field] for field in fields)
+    elif _objects(x):
         x = tuple(x.flat)
     if isinstance(x, (list, tuple)):
         for item in x:
             if problem := _coarse(name, item):
                 return problem
-    elif hasattr(x, "dtype"):
-        kind = getattr(x.dtype, "name", None) or str(x.dtype).rsplit(".", 1)[-1]
-        if "float16" in kind:
-            return f"{name} are {kind}, too coarse to judge: copy them before the cast to half precision"
+    elif hasattr(x, "dtype") and (kind := _half_kind(x)):
+        return (
+            f"{name} are {kind}, too coarse to judge: copy them before the cast to half precision"
+        )
     return ""
 
 

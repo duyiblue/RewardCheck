@@ -384,3 +384,26 @@ def test_exploding_advantages_do_not_crash_the_standardization_hint(large):
     )
     assert report.status == "FAIL" and "env=0 t=0" in str(report)
     assert "standardized" not in report.note
+
+
+@pytest.mark.sb3
+@pytest.mark.parametrize("field", ["advantages", "returns"])
+def test_masked_target_precision_is_irrelevant(field):
+    import numpy as np
+
+    data = {
+        "rewards": [1, 0],
+        "values": [0, 0],
+        "mask": [1, 0],
+        "dones": [1, 1],
+        "gamma": 1,
+        "gae_lambda": 1,
+    }
+    visible = [np.float32(1), np.float16(np.nan)]
+    assert check_arrays(**data, **{field: visible}).ok
+    assert check_arrays(**data, **{field: [np.float16(1), np.float32(0)]}).status == "UNKNOWN"
+
+
+def test_missing_alternate_bootstrap_is_not_evidence_for_an_off_by_one_hint():
+    report = check_arrays(rewards=[1], values=[0], advantages=[7], dones=[1], gamma=1, gae_lambda=1)
+    assert report.status == "FAIL" and not report.note

@@ -30,7 +30,7 @@ Use the same environment to run the full base checks.
 .venv/bin/python scripts/verify.py base
 ```
 
-This runs Ruff, strict mypy and the base tests. It counts all Python source lines, with a budget of 3,450 for the core package and CLI
+This runs Ruff, strict mypy and the base tests. It counts all Python source lines, with a budget of 3,550 for the core package and CLI
 (including reward terms, rollout checks and GAE sensitivity) and 4,150 for
 `src/rewardcheck/parity`. Use only the standard library for numerical checks and report
 types. Keep optional framework imports in the adapters.

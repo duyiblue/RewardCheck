@@ -180,6 +180,72 @@ def test_capturing_arrays_does_not_hide_half_precision(field):
     assert result.status == "UNKNOWN" and not result.metrics and "float16" in str(result)
 
 
+@pytest.mark.sb3
+@pytest.mark.parametrize("precision", ["float16", "bfloat16", "float32"])
+@pytest.mark.parametrize("target", ["advantages", "returns"])
+def test_rounding_the_reward_does_not_invent_a_gae_failure(precision, target):
+    import numpy as np
+    import torch
+
+    # Compute targets from the original rewards. Only the logged rewards were cast.
+    raw = np.array([0.1, -0.1], dtype=np.float32)
+    logged = (
+        torch.tensor(raw, dtype=torch.bfloat16)
+        if precision == "bfloat16"
+        else raw.astype(precision)
+    )
+    data = {
+        "terms": {"earned": raw}, "rewards": logged, "values": [0.25, 0.25],
+        "dones": [1, 1], "gamma": 0.99, "gae_lambda": 0.95,
+    }  # fmt: skip
+    stored = raw.copy() if target == "returns" else raw - 0.25
+    clean = sensitivity.check_arrays(**data, **{target: stored})
+    assert clean.status == ("PASS" if precision == "float32" else "UNKNOWN"), clean
+    assert bool(clean.metrics) == clean.ok
+    stored[1] += 1
+    broken = sensitivity.check_arrays(**data, **{target: stored})
+    assert broken.status == "FAIL" and not broken.metrics
+    assert [f.position for f in broken.findings if f.status == "FAIL"] == ["env=0 t=1"]
+
+
+@pytest.mark.sb3
+@pytest.mark.parametrize("precision", ["float16", "bfloat16"])
+def test_power_of_two_reward_rounding_is_asymmetric_for_both_signs(precision):
+    import torch
+
+    dtype = getattr(torch, precision)
+    # Just below 1 the representable numbers are twice as close as just above 1.
+    shift = 0.375 * torch.finfo(dtype).eps
+    raw = torch.tensor([1 + shift, 1 - shift, -1 - shift, -1 + shift])
+    recorded = torch.tensor([1, 1, -1, -1], dtype=dtype)
+    assert (raw.to(dtype) != recorded).tolist() == [False, True, False, True]
+    result = sensitivity.check_arrays(
+        terms={"earned": raw}, rewards=recorded, values=[0] * 4, advantages=raw,
+        dones=[1] * 4, gamma=1, gae_lambda=1,
+    )  # fmt: skip
+    failures = [f.position for f in result.findings if f.status == "FAIL"]
+    assert failures == ["env=0 t=1", "env=0 t=3"], result
+
+
+@pytest.mark.sb3
+def test_reward_precision_follows_each_visible_cell_in_a_mixed_capture():
+    import torch
+
+    half = torch.tensor(0.1, dtype=torch.float16)
+    coarse = torch.tensor(0.1, dtype=torch.bfloat16)
+    single = torch.tensor(0.1, dtype=torch.float32)
+    # The first environment skips a masked hole. The only real error is smaller
+    # than the bfloat16 rounding allowance but was recorded in float32.
+    result = sensitivity.check_arrays(
+        terms={"earned": [[0.1] * 3, [0.1] * 3]}, rewards=[[half, math.nan, coarse], [single] * 3],
+        values=[[0] * 3] * 2, advantages=[[0.2, math.nan, 0.1], [0.1, 0.1002, 99]],
+        dones=[[0, 0, 1], [1, 1, 0]], mask=[[1, 0, 1], [1, 1, 0]], time_major=False,
+        gamma=1, gae_lambda=1,
+    )  # fmt: skip
+    assert result.status == "FAIL" and not result.metrics
+    assert [f.position for f in result.findings if f.status == "FAIL"] == ["env=1 t=1"], result
+
+
 @pytest.mark.parametrize(
     "edit,status",
     [
@@ -310,3 +376,45 @@ def test_unrepresentable_removal_is_not_a_finite_effect_even_with_exact_cancella
     )
     assert result.status == "UNKNOWN" and not result.metrics
     assert "exceeds numeric range" in str(result)
+
+
+@pytest.mark.sb3
+def test_logged_reward_and_the_actual_gae_input_have_distinct_evidence():
+    import numpy as np
+
+    reward = np.array([0.1], dtype=np.float32)
+    logged = reward.astype(np.float16)
+    args = {
+        "rewards": logged,
+        "advantages": reward,
+        "values": [0],
+        "dones": [1],
+        "gamma": 1,
+        "gae_lambda": 1,
+    }
+    # If the trainer actually consumed the half value, 0.1 is an incorrect target.
+    actual = gae.check_arrays(**args)
+    assert actual.status == "FAIL" and not actual.note
+    # For a log recorded after computing the targets, the same difference is ambiguous.
+    result = sensitivity.check_arrays(terms={"goal": reward.copy()}, **args)
+    assert result.status == "UNKNOWN" and not result.metrics and not result.note
+    assert not any(f.status == "FAIL" for f in result.findings)
+    assert "rounding" in str(result)
+
+
+@pytest.mark.sb3
+def test_truncation_zero_has_no_reward_rounding_allowance():
+    import numpy as np
+
+    report = sensitivity.check_arrays(
+        terms={"goal": [1]},
+        rewards=np.array([1], dtype=np.float16),
+        values=[0],
+        advantages=[0.0002],
+        terminated=[0],
+        truncated=[1],
+        truncation="zero",
+        gamma=1,
+        gae_lambda=1,
+    )
+    assert report.status == "FAIL" and "requires zero advantage" in str(report)

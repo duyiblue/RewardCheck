@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 from . import gae
-from ._arrays import Grid, _coarse, _grid, _plain
+from ._arrays import Grid, _grid, _logged, _plain
 from .report import Finding, Report
 from .terms import _Batch
 
@@ -62,9 +62,11 @@ def check_arrays(
     Use raw advantages or unnormalized returns. Declare raw=False for normalized targets
     or additive=False for nonlinear aggregation, which need a replay of the actual transform.
     Complete, expected_terms, precision and resolution control term reconciliation only.
-    Check payment rules separately with terms.check_arrays. The numerical threshold sums
-    the term tolerance and GAE's float32 tolerance along the same discounted path as the
-    term. A flip requires opposite signs with both magnitudes above that threshold.
+    Check payment rules separately with terms.check_arrays. FP16 and BF16 rewards may
+    have been rounded on export, so only gaps beyond rounding and GAE tolerance fail.
+    The numerical threshold sums the term tolerance and GAE's float32 tolerance
+    along the same discounted path as the term. A flip requires opposite signs
+    with both magnitudes above that threshold.
 
     RMS values overlap and cannot be added as shares. This does not predict policy changes.
     """
@@ -78,8 +80,10 @@ def check_arrays(
         layout, values=values, advantages=advantages, returns=returns,
         gamma=gamma, gae_lambda=gae_lambda, mask=mask,
     )  # fmt: skip
-    why = _coarse("advantages", advantages) or _coarse("returns", returns)
-    data = {k: _plain(v) for k, v in inputs.items()}
+    why = ""
+    data = {
+        k: _logged(v) if k in ("advantages", "returns") else _plain(v) for k, v in inputs.items()
+    }
     for name, original in inputs.items():
         if original is not None and data[name] is None:
             why = f"{name} was supplied but contains no data"

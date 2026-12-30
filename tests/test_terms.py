@@ -448,6 +448,16 @@ def test_missing_value_does_not_remove_its_column_from_other_dominance_compariso
     assert table["c"].dominant == 1
 
 
+@pytest.mark.parametrize("unreadable", [None, [1], [[1], [2, 3]]])
+def test_a_column_without_a_usable_layout_prevents_any_verified_majority(unreadable):
+    report = terms.check_arrays(
+        terms={"lost": unreadable, "goal": [3, 1], "speed": [1, 3]}, rewards=[4, 4]
+    )
+    assert report.status == "UNKNOWN"
+    assert report.metrics["goal"].dominant == report.metrics["speed"].dominant == 0
+    assert report.metrics["goal"].mean == report.metrics["speed"].mean == 2
+
+
 def test_reusing_a_captured_column_does_not_read_it_twice_or_verify_the_event():
     class Sensor:
         reads = 0
@@ -464,3 +474,53 @@ def test_reusing_a_captured_column_does_not_read_it_twice_or_verify_the_event():
             terms={"goal": term}, rewards=total, payments={"goal": terms.Payment(event)}
         )
         assert check.coverage == {"sum": "PASS", "payments": "UNKNOWN"}
+
+
+@pytest.mark.sb3
+@pytest.mark.parametrize("layout", ["list", "object", "chunks"])
+def test_padding_precision_does_not_hide_a_payment_or_block_a_sum(layout):
+    import numpy as np
+
+    def capture(x):
+        row, pad = np.float32(x), np.float16(np.nan)
+        if layout == "chunks":
+            return [np.array([[v]]) for v in (row, pad)]
+        if layout == "object":
+            return np.array([row, pad], dtype=object)
+        return [row, pad]
+
+    for amount in [0, 1]:
+        result = terms.check_arrays(
+            terms={"goal": capture(amount)},
+            rewards=capture(amount),
+            mask=[1, 0],
+            payments={"goal": terms.Payment([1, 0])},
+        )
+        assert result.coverage == {"sum": "PASS", "payments": "PASS" if amount else "FAIL"}
+        assert result.metrics["goal"].eligible == 1
+        if not amount:
+            assert [f.position for f in result.findings if f.status == "FAIL"] == ["env=0 t=0"]
+
+
+@pytest.mark.sb3
+def test_half_precision_payment_in_another_env_cannot_erase_a_known_miss():
+    import torch
+
+    mixed = [torch.tensor([0, 1], dtype=torch.float16), torch.tensor([0, 1], dtype=torch.float32)]
+    result = terms.check_arrays(
+        terms={"goal": mixed},
+        rewards=[[0, 1], [0, 1]],
+        time_major=False,
+        payments={"goal": terms.Payment([[1, 1], [1, 1]])},
+    )
+    assert result.coverage == {"sum": "UNKNOWN", "payments": "FAIL"}
+    assert [f.position for f in result.findings if f.status == "FAIL"] == ["env=1 t=0"]
+
+
+@pytest.mark.sb3
+def test_partial_precision_does_not_weaken_an_independent_sum():
+    import numpy as np
+
+    result = terms.check_arrays(terms={"x": [0, 0]}, rewards=[np.float16(0), np.float32(1)])
+    assert result.status == "FAIL"
+    assert [f.position for f in result.findings if f.status == "FAIL"] == ["env=0 t=1"]

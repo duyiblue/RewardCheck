@@ -72,7 +72,8 @@ assert (goal.paid, goal.eligible) == (1, 1)
   `abs_share` divides each sum of magnitudes by the sum across terms. It is undefined
   when all contributions are zero. `dominant` counts steps where the magnitude exceeds
   that of all other terms combined. The comparison uses the exact recorded values
-  at that step. Ties and steps with a missing contribution have no winner.
+  at that step. Ties and steps with a missing contribution have no winner. If a column
+  has no usable layout, no majority can be verified for that batch.
   `peak_at` is a zero-based `(time, env)` pair.
 - `active` counts steps with magnitude strictly above `epsilon`, zero by default.
   `active_mean_abs` and `active_peak` are undefined without an activation. Zero can
@@ -110,11 +111,12 @@ The per-cell reference uses `math.fsum`. The tolerance for n terms uses
 `u = 2**-24` for float32 or `2**-53` for float64. Float32 also allows subnormal
 rounding. A nonzero contribution that would round to zero gives UNKNOWN. Choose
 `precision` for the actual accumulation. Keep FP32 reward records even under autocast.
-Casting a half-precision log back to float32 cannot recover lost bits. A finite FP16
-or BF16 total or contribution makes the sum UNKNOWN. A half-precision contribution
-also leaves that term's payment UNKNOWN, since a small payment may have rounded to zero.
-Other payment rules still run. A NaN on a known valid step fails. Set `resolution`
-to the largest acceptable error in reward units, by default 0.001. A discrepancy beyond the
+Casting a half-precision log back to float32 cannot recover lost bits. An FP16 or BF16
+total or contribution leaves the sum unresolved at that step. The payment for a
+half-precision contribution is also unresolved, since a small payment may have rounded
+to zero. Other steps still count, even in the same term. Masked padding never sets the
+precision for a valid step. A NaN on a known valid step fails. Set `resolution` to the
+largest acceptable error in reward units, by default 0.001. A discrepancy beyond the
 bound fails. A match requiring a larger bound than the chosen resolution is UNKNOWN.
 `report.totals` and `report.tolerance` retain time-major grids with skipped cells set
 to `None`. Shared bugs in weights and cancelling errors can survive an exact match.
@@ -134,9 +136,21 @@ assert effect.metrics["success"].delta == ((1.0,), (1.0,))
 
 The calculation requires both the sum and GAE checks to pass. If the reward and term
 share storage, the checker withholds removal estimates and still reports any GAE
-violations it can establish. Keep the rollout, critic and
-boundary flags fixed. At each valid step the change in raw advantage equals this step's
-contribution plus `gamma * gae_lambda` times the next visible change in that environment.
+violations it can establish.
+
+`sensitivity.check_arrays` allows for reward rounding during export. For example,
+a terminal reward of `0.1` stored in FP16 becomes `0.0999755859375`. With a zero critic,
+a recorded advantage of `0.1` gives UNKNOWN, while an advantage of `1.1` fails.
+The checker allows half the spacing to the next representable FP16 or BF16 value
+in the direction of the discrepancy, plus the normal GAE tolerance. This assumes
+rounding to nearest. Preserve the original dtype when passing logs to the checker.
+
+Use `gae.check_arrays` directly if you know the exact inputs the trainer used. If the
+trainer used `0.0999755859375` itself, that is the reward the equation must reproduce.
+
+Keep the rollout, critic and boundary flags fixed. At each valid step the change in
+raw advantage equals this step's contribution plus `gamma * gae_lambda` times the
+next visible change in that environment.
 An ending stops propagation. A forced zero target also removes the current contribution.
 `delta` holds the original minus the counterfactual, in time-major order. `resolved`
 counts changes above the accumulated numerical tolerance, and `flips` counts sign

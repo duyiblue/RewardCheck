@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from ._arrays import Grid, _cell_problem, _coarse, _dims, _grid, _plain, _shared, _snapshot
+from ._arrays import Grid, _cell_problem, _coarse, _dims, _grid, _Half, _plain, _shared, _snapshot
 from .report import Finding, Report
 
 Spot = tuple[int, int]  # time, environment
@@ -164,7 +164,7 @@ class _Batch:
         self.mask_incomplete = False
         self.sources, self.rewards, self.precision = parts, rewards, precision
         self.snapshots: dict[int, Any] = {}
-        self.actual = _snapshot(self.snapshots, rewards)
+        self.actual = _snapshot(self.snapshots, rewards, logged=True)
         if (
             not isinstance(parts, Mapping)
             or not parts
@@ -172,7 +172,7 @@ class _Batch:
         ):
             self.problems.append(_unknown("supply at least one named contribution"))
             return
-        raw = {name: _snapshot(self.snapshots, x) for name, x in parts.items()}
+        raw = {name: _snapshot(self.snapshots, x, logged=True) for name, x in parts.items()}
         if not isinstance(time_major, bool):
             self.problems.append(_unknown("time_major must be boolean"))
             return
@@ -198,9 +198,6 @@ class _Batch:
             self.problems.append(_unknown("no valid step to check"))
             return
         for name, x in raw.items():
-            if why := _coarse(name, parts[name]):
-                self.coarse.add(name)
-                self.problems.append(_unknown(why))
             if grid := self.read(name, x, check="reward_sum"):
                 self.parts[name] = grid
 
@@ -214,8 +211,12 @@ class _Batch:
             )
             return None
         for t, e in self.spots:
-            status, why = _cell_problem(grid[t][e], flag)
-            if not status and self.single and not flag and 0 < abs(grid[t][e]) <= 2.0**-150:
+            value = grid[t][e]
+            if not flag and isinstance(value, _Half) and name not in self.coarse:
+                self.coarse.add(name)
+                self.problems.append(_unknown(_coarse(name, value), check))
+            status, why = _cell_problem(value, flag)
+            if not status and self.single and not flag and 0 < abs(value) <= 2.0**-150:
                 status, why = "UNKNOWN", "rounds to zero in float32"
             if status:
                 self.problems.append(Finding(status, check, _where((t, e)), reason=f"{name} {why}"))
@@ -266,19 +267,17 @@ class _Batch:
         before = len(self.problems)
         flags = _snapshot(self.snapshots, rule.eligible)
         event = self.read(f"{name} eligibility", flags, flag=True, check=check)
-        if name in self.coarse:
-            self.problems.append(_unknown(f"{name} needs full precision to verify payment", check))
-            return None, None
         if event is None:
             return None, None
         paid = eligible = 0
         incomplete = self.mask_incomplete
         sign = 1 if rule.direction == "positive" else -1
         for t, e in self.spots:
-            if event[t][e] is None or self.parts[name][t][e] is None:
+            amount = self.parts[name][t][e]
+            if event[t][e] is None or amount is None or isinstance(amount, _Half):
                 incomplete = True
                 continue
-            due, amount = bool(event[t][e]), self.parts[name][t][e]
+            due = bool(event[t][e])
             eligible += due
             if due and sign * amount > eps:
                 paid += 1
@@ -321,8 +320,9 @@ class _Batch:
             thresholds[name] = eps
             if name in rules:
                 payments_seen[name] = self.payment(name, rules[name], eps)
-        # A missing value invalidates its own summary and only that step's majority.
-        cells = zip(*columns.values(), strict=True)
+        # A missing cell blocks one majority. An unreadable column blocks every majority.
+        complete = bool(columns) and len(columns) == len(self.sources)
+        cells = zip(*columns.values(), strict=True) if complete else ()
         dominant = Counter(_dominant(cell) for cell in cells if None not in cell)
         values = {k: v for k, v in columns.items() if k in thresholds and None not in v}
         # Scale before squaring and summing so large, finite inputs still have usable statistics.
@@ -389,8 +389,6 @@ class _Batch:
             return [_unknown("choose float32 or float64 and a positive resolution", check)], (), ()
         if rewards is None:
             return [_unknown("record the independent reward total", check)], (), ()
-        if why := _coarse("rewards", rewards):
-            return [_unknown(why, check)], (), ()
         if not actual:
             return [_unknown("total rewards have the wrong shape", check)], (), ()
         unit = 2.0 ** (-24 if precision == "float32" else -53)
@@ -404,6 +402,8 @@ class _Batch:
         for t, e in self.spots:
             amounts = [g[t][e] for g in self.parts.values()]
             seen = actual[t][e]
+            if self.coarse and any(isinstance(v, _Half) for v in (*amounts, seen)):
+                continue  # already reported at capture, other cells may still contradict
             where = _where((t, e))
             if seen is None or None in amounts:
                 found.append(Finding("UNKNOWN", check, where, reason="incomplete cell"))
@@ -431,7 +431,7 @@ class _Batch:
             found.append(_unknown("some steps have no valid mask", check))
         if _shared(rewards, tuple(self.sources.values())):
             found.append(_unknown("record total rewards independently of the contributions", check))
-        if not found:
+        if not found and not self.coarse:
             found.append(Finding("PASS", check, reason=f"{len(self.spots)} additive rewards match"))
         return found, tuple(map(tuple, sums)), tuple(map(tuple, errors))
 
@@ -460,8 +460,6 @@ class _Batch:
             or set(expected_terms) != self.parts.keys()
         ):
             why = "recorded terms differ from expected_terms"
-        elif self.coarse:
-            why = "capture full precision contributions before comparing"
         findings, totals, tolerance = self.reconcile(resolution, why)
         return Result(
             (*self.problems, *findings), boundary, metrics=table, totals=totals, tolerance=tolerance

@@ -271,6 +271,22 @@ def test_a_dump_without_the_training_mask_is_incomplete():
     assert result.findings[0].position == "sample=2"
 
 
+@pytest.mark.parametrize(
+    "schedule,single", [([2], True), ((2,), True), (2, False), ((), False), ((2, 2), False)]
+)
+def test_slime_requires_a_single_step_schedule_on_every_shard(schedule, single):
+    rollout, train = slime(*scores(responses=4, tokens=60))
+    train["dp_shards"].append({"num_microbatches": schedule})
+    evidence = parity.Evidence(actor_revision="17", raw_t1_unfiltered=True)
+    case = parity.from_slime(rollout, train, evidence=evidence)
+    report = parity.check(case, gate=GATE)
+    if single:
+        assert case.evidence.source == "pre_update_forward" and report.ok
+    else:
+        assert case.evidence.source == "unknown"
+        assert (report.status, report.next_probe) == ("UNKNOWN", "collect_frozen_recompute")
+
+
 def test_slime_versions_and_schedule_are_evidence():
     data = scores(responses=4, tokens=60)
     bare = parity.Evidence(actor_revision="17", raw_t1_unfiltered=True)

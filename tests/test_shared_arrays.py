@@ -173,6 +173,31 @@ def test_object_array_shallow_copy_is_not_an_independent_snapshot():
 
 
 @pytest.mark.sb3
+@pytest.mark.parametrize("as_array", [False, True])
+def test_structured_object_fields_retain_their_storage_and_precision(as_array):
+    from copy import deepcopy
+
+    import numpy as np
+
+    a = np.empty(2, dtype=[("sensor", [("row", object)])])
+    rows = a["sensor"]["row"]
+    for i in range(2):
+        rows[i] = np.array([float(i)]) if as_array else [float(i)]
+    b = a.copy()
+    rows[0][0] = 2
+    assert b["sensor"]["row"][0][0] == 2
+    keys = {"actor_ids": [1, 2], "stored_ids": [1, 2]}
+    assert _shared(a, b) and _shared(a[0], b[0])
+    assert rollout.check_observations(a, b, **keys).status == "UNKNOWN"
+    assert terms.check_arrays(terms={"x": a}, rewards=b).status == "UNKNOWN"
+    independent = deepcopy(a)
+    assert rollout.check_observations(a, independent, **keys).ok
+    assert terms.check_arrays(terms={"x": a}, rewards=independent).ok
+    rows[0] = np.array([2], dtype=np.float16)
+    assert terms.check_arrays(terms={"x": a}, rewards=independent).status == "UNKNOWN"
+
+
+@pytest.mark.sb3
 def test_nested_object_columns_preserve_storage_and_precision():
     import numpy as np
 
