@@ -55,10 +55,13 @@ class LiveCheck:
             report = self._error_report(exc)
         self.report = report
         self._enforce()
-        if report.ok:
-            print(f"RewardCheck {self.trainer} PASS [{report.boundary}]")
-        else:
-            print(f"RewardCheck {self.trainer} before update 1\n{report}", file=sys.stderr)
+        stream = sys.stdout if report.ok else sys.stderr
+        message = f"PASS [{report.boundary}]" if report.ok else f"before update 1\n{report}"
+        try:
+            print(f"RewardCheck {self.trainer} {message}", file=stream, flush=True)
+        except (OSError, ValueError):
+            # Closed streams and disconnected collectors must not change the verdict.
+            pass
 
     def _enforce(self) -> None:
         if self.strict and self.report is not None and not self.report.ok:

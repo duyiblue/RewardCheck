@@ -1,6 +1,7 @@
 """Exercise live reporting without importing a trainer."""
 
 import sys
+from io import StringIO
 from types import SimpleNamespace
 
 import pytest
@@ -80,3 +81,24 @@ def test_interrupt_is_never_swallowed():
 
     with pytest.raises(KeyboardInterrupt):
         LiveCheck("trainer", strict=False).run(interrupt)
+
+
+@pytest.mark.parametrize("status,stream", [("PASS", "stdout"), ("FAIL", "stderr")])
+@pytest.mark.parametrize("broken", ["write", "flush", "closed"])
+def test_broken_logging_cannot_abort_training_or_lose_the_report(
+    monkeypatch, status, stream, broken
+):
+    def disconnected(*args):
+        raise BrokenPipeError
+
+    sink = StringIO()
+    if broken == "closed":
+        sink.close()
+    else:
+        setattr(sink, broken, disconnected)
+    guard = LiveCheck("SB3", strict=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, stream, sink)
+        guard.run(lambda: Report((Finding(status, "returns"),)))
+        guard.run(lambda: pytest.fail("logging failure triggered another check"))
+    assert guard.report.status == status
