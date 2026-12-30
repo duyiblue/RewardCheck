@@ -213,3 +213,49 @@ def test_copying_for_removal_does_not_make_a_reused_total_independent():
     reward = [3, -2, 1, 1]
     report = example(rewards=reward, terms={"only": reward})
     assert report.status == "UNKNOWN" and not report.metrics
+
+
+@pytest.mark.parametrize("field", ["returns", "mask", "next_values", "terminated", "truncated"])
+def test_a_supplied_missing_array_is_not_an_omitted_argument(field):
+    # A masked scalar such as numpy.ma.masked converts to None.
+    result = example(**{field: Array(None)})
+    assert result.status == "UNKNOWN" and not result.metrics and field in str(result)
+
+
+def test_fixed_zero_targets_stop_credit_but_still_have_a_storage_tolerance():
+    # The exact first advantage is negative both with and without the bonus.
+    # The stored zero target and its predecessor each have a legal +9e-6 residual.
+    result = sensitivity.check_arrays(
+        terms={"bonus": [4e-5, 1], "cost": [-4.3e-5, 0]}, rewards=[-3e-6, 1],
+        values=[0, 0], advantages=[15e-6, 9e-6], gamma=1, gae_lambda=1,
+        terminated=[0, 0], truncated=[0, 1], truncation="zero",
+    )  # fmt: skip
+    assert result.ok, result
+    bonus = result.metrics["bonus"]
+    assert bonus.delta == ((4e-5,), (0.0,)) and bonus.resolved == 1 and bonus.flips == 0
+
+
+def test_use_raw_returns_when_the_optimizer_received_standardized_advantages():
+    raw = [3, -2, 1, 1]
+    mean = sum(raw) / len(raw)
+    std = math.sqrt(sum((a - mean) ** 2 for a in raw) / (len(raw) - 1))
+    normalized = example(advantages=[(a - mean) / std for a in raw])
+    assert normalized.status == "FAIL" and "standardized" in normalized.note
+    assert not normalized.metrics
+    assert example(advantages=None, returns=raw).metrics == example().metrics
+
+
+def test_unrepresentable_removal_is_not_a_finite_effect_even_with_exact_cancellation():
+    result = sensitivity.check_arrays(
+        terms={"x": [6e307] * 3, "offset": [-6e307] * 3},
+        rewards=[0] * 3,
+        values=[0] * 3,
+        advantages=[0] * 3,
+        dones=[0, 0, 1],
+        gamma=1,
+        gae_lambda=1,
+        precision="float64",
+        resolution=1e300,
+    )
+    assert result.status == "UNKNOWN" and not result.metrics
+    assert "exceeds numeric range" in str(result)

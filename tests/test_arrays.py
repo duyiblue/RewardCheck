@@ -370,3 +370,17 @@ def test_numpy_like_scalars_for_gamma() -> None:
 
     kwargs = {**common(d, "advantages", "last_values"), "gamma": Scalar(GAMMA)}
     assert check_arrays(**kwargs, dones=d["done"]).ok
+
+
+@pytest.mark.parametrize("large", [(1e308, 1e308), (1e300, -1e300)])
+def test_exploding_advantages_do_not_crash_the_standardization_hint(large):
+    report = check_arrays(
+        rewards=[1] * 3,
+        values=[0] * 3,
+        advantages=[2, *large],
+        dones=[True] * 3,
+        gamma=1,
+        gae_lambda=1,
+    )
+    assert report.status == "FAIL" and "env=0 t=0" in str(report)
+    assert "standardized" not in report.note

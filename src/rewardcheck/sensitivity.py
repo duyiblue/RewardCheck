@@ -90,6 +90,9 @@ def check_arrays(
         gamma=gamma, gae_lambda=gae_lambda, mask=mask,
     )  # fmt: skip
     data = {k: _plain(v) for k, v in inputs.items()}
+    for name, original in inputs.items():
+        if original is not None and data[name] is None:
+            return unknown(f"{name} was supplied but contains no data")
     observed = gae.check_arrays(time_major=time_major, **data)
     parts = check_terms(
         terms=terms, rewards=data["rewards"], mask=data["mask"], time_major=time_major,
@@ -127,12 +130,16 @@ def check_arrays(
                 tol = parts.tolerance[t][env]
                 if tol is None:
                     continue
+                v = float(value[t][env])
+                a = float(target[t][env]) - (v if returns is not None else 0.0)
                 if cut[t][env] and data.get("truncation") == "zero":
-                    delta[t][env] = following = change = threshold = 0.0
+                    # Removal cannot move this target. Its stored residual can still
+                    # affect the preceding step, since GAE permits abs(A) <= ATOL here.
+                    delta[t][env] = change = 0.0
+                    following, threshold = a, gae.ATOL
                     continue
                 carry = 0.0 if ended[t][env] or cut[t][env] else discount
-                r, v, c = float(reward[t][env]), float(value[t][env]), float(term[t][env])
-                a = float(target[t][env]) - (v if returns is not None else 0.0)
+                r, c = float(reward[t][env]), float(term[t][env])
                 # The checked equation gives the discounted bootstrap including at timeouts.
                 boot = a - r + v - carry * following
                 spread = max(abs(carry * following), abs(carry * (following - change)))

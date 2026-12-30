@@ -153,6 +153,10 @@ def check_batch(
 
 
 def _standardized(flat: list[float]) -> bool:
+    # A unit-variance sample cannot have a deviation larger than sqrt(n). Avoid
+    # overflowing the diagnostic sum or squares on an already divergent rollout.
+    if max(map(abs, flat)) > 2 * math.sqrt(len(flat)) + 1:
+        return False
     mean = math.fsum(flat) / len(flat)
     spread = math.sqrt(math.fsum((x - mean) ** 2 for x in flat) / max(len(flat) - 1, 1))
     return abs(mean) < 1e-3 and abs(spread - 1.0) < 1e-2
