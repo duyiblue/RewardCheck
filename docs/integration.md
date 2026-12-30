@@ -7,7 +7,8 @@ rollout. Neither path needs a separate RewardCheck command.
 Install RewardCheck into the environment that runs the trainer. From a checkout,
 `python -m pip install .` installs only the checker. You can also install
 `'.[sb3]'`, `'.[trl]'` or `'.[rsl]'` in a fresh environment. Pin the project revision and
-trainer version in CI. The live adapters below were tested on CPU.
+trainer version in CI. The live adapters below were tested on CPU and
+[CUDA](validation/README.md#first-rollout-checks).
 
 ## Stable-Baselines3
 
@@ -22,8 +23,9 @@ model.learn(total_timesteps=1_000_000, callback=check)
 
 Use `FirstRollout()` without callbacks. Pass the wrapper directly as the top-level
 callback. Use a fresh instance for each `learn()` call. It accepts a single SB3
-callback, a function or a list of SB3 callbacks. The wrapper preserves the final
-bootstrap inputs, runs your callbacks in order, then reads the complete buffer
+callback, a function or a list of SB3 callbacks. The wrapper copies the final
+bootstrap inputs before forwarding them to your callbacks' `update_locals`.
+It runs the rollout-end callbacks in order, then reads the complete buffer
 before training shuffles it. Putting a checker first in a list could miss a reward
 written by a later callback.
 
@@ -33,8 +35,10 @@ RewardCheck SB3 PASS [2.7.0 PPO rollout=1 steps=8 envs=2 raw GAE, returns, finit
 
 The adapter compares raw advantages with the GAE equation and recorded returns
 with the standard float32 sum of advantages and values. It checks that actions
-and stored log probabilities are finite, without rescoring them. A consistent buffer can
-still contain the wrong rewards. Use [independent event records](robotics.md) to
+and stored log probabilities are finite, without rescoring them. Checks read
+the underlying array even for NumPy masked inputs, since SB3 consumes those
+values. A consistent buffer can still contain the wrong rewards.
+Use [independent event records](robotics.md) to
 check for a missed bonus.
 
 The [live callback](../src/rewardcheck/_sb3_live.py) supports the standard
@@ -42,9 +46,21 @@ The [live callback](../src/rewardcheck/_sb3_live.py) supports the standard
 2.7.0, 2.7.1, 2.8.0, 2.9.0 and 2.9.2. Versions 2.0.0 and 2.1.0 provide stale
 final-step inputs. Unverified versions, custom collectors, dictionary buffers,
 an interrupted first rollout and unsupported callback placement give UNKNOWN.
-The [isolated preflight](README.md#stable-baselines3) supports a wider range of
-on-policy algorithms. It starts a new rollout and closes the environment, so
-always give it a factory for a disposable model.
+
+For a pytest check of the same buffer fields, use the
+[SB3 template](../examples/integration/sb3_preflight.py).
+
+```python
+from rewardcheck.sb3 import check_rollout
+
+report = check_rollout(make_model, callbacks=make_callbacks())
+report.assert_ok(require=("gae", "returns", "policy_inputs"))
+```
+
+Supply a disposable model factory and fresh callbacks. The preflight reads the
+bootstrap at the GAE call, stops before optimization and closes the environment.
+It also supports SB3 2.0.0 and 2.1.0. For other on-policy algorithms,
+[`check_gae`](README.md#stable-baselines3) checks raw advantages alone.
 
 ## RSL-RL
 
@@ -55,7 +71,11 @@ before constructing `OnPolicyRunner`. Leave all training hyperparameters intact.
 cfg["algorithm"]["class_name"] = "rewardcheck.rsl_rl:CheckedPPO"
 ```
 
-[CheckedPPO](../src/rewardcheck/rsl_rl.py) records the first 16 environments
+[CheckedPPO](../src/rewardcheck/rsl_rl.py) checks tensor shapes across all
+environments before sampling. Rewards, dones and any supplied `time_outs`
+must each have shape `(num_envs,)`. A singleton flag could otherwise broadcast
+and give several environments the same timeout adjustment.
+For numerical comparisons it records the first 16 environments
 (or all if fewer) for every step of the first rollout. Before the first
 `update()` consumes storage it checks these measurements.
 
@@ -81,7 +101,8 @@ capture points. Validation can synchronize the device on the first update.
 ## Reporting and stopping
 
 The live adapters observe by default. A successful first check prints one line.
-A non-PASS report goes to standard error and training continues. Inspect
+A non-PASS report goes to standard error and training continues. A closed log
+stream leaves the report available. Inspect
 `check.report` on SB3 or `runner.alg.report` on RSL-RL. Both start as `None`.
 The check runs once. Later batches have no verdict.
 
@@ -92,6 +113,37 @@ A FAIL, UNKNOWN or ERROR raises `rewardcheck.RewardCheckError` with the original
 `.report`. Do not catch it and continue training. Strict checks cannot coordinate
 a distributed stop. Exceptions from your trainer or callbacks still propagate.
 Invalid configuration can raise immediately in either mode.
+
+### Require evidence for a particular check
+
+Use `report.coverage` to see which checks ran. A required item must be
+`PASS`. Missing evidence makes an otherwise passing live report `UNKNOWN`.
+Use strict mode to block the update. Unrecognized names raise `ValueError`
+at setup.
+
+```python
+# SB3
+check = FirstRollout(callbacks, strict=True, require=("gae", "returns", "policy_inputs"))
+
+# RSL-RL, for a test run designed to include a timeout in the sample
+cfg["algorithm"]["rewardcheck_strict"] = True
+cfg["algorithm"]["rewardcheck_require"] = ["observations", "reward_sum", "timeouts"]
+```
+
+| Coverage key | SB3 PPO / A2C | RSL-RL PPO |
+|---|---|---|
+| `gae`, `returns` | Raw GAE, then returns equal to values plus advantages | Both reflect the same GAE check on returns minus values |
+| `policy_inputs` | Finite actions and log probabilities | Finite and unchanged actions, log probabilities and policy advantages |
+| `observations` | `NOT_CHECKED` | Actor fields matched to storage, or `NOT_CHECKED` when omitted |
+| `reward_sum`, `dones`, `values` | `NOT_CHECKED` | Incoming rewards with declared adjustments, flags and critic values matched to storage |
+| `timeouts` | `NOT_CHECKED` | Requires a declared event with compensation distinguishable above rounding tolerance |
+
+For RSL-RL, absent flags, zero events or adjustments too small to resolve
+leave `timeouts=UNKNOWN` on a healthy sample. A PASS only covers declared
+adjustments in the sample. Use an independent event record to catch a missing
+declaration. Requirements never expand the sampled environments or rollout count.
+
+### CleanRL
 
 For a [CleanRL PPO loop](../examples/integration/cleanrl_ppo.py.txt), insert
 the snippet after returns are computed and before flattening. It calls

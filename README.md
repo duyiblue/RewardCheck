@@ -33,7 +33,8 @@ model.learn(total_timesteps=1_000_000, callback=FirstRollout(callbacks))
 Use `FirstRollout()` if you have no callbacks. RewardCheck reads the first complete rollout
 after your callbacks run, checks raw advantages and returns, then leaves later rollouts alone.
 By default it reports problems and training continues. Use `strict=True` to stop before
-the first update unless the check passes.
+the first update unless the check passes. Use [required coverage](docs/integration.md#require-evidence-for-a-particular-check)
+to make specific evidence mandatory.
 
 | Your project | One-time setup |
 |---|---|
@@ -160,7 +161,7 @@ The [framework guide](docs/frameworks.md) maps training buffers to arguments for
 | Parallel or recurrent rollouts | [`rollout`](docs/robotics.md#match-observations-to-actions) | Actor and buffer observations, trajectory padding, sample IDs, weights and loss divisors |
 | A rollout with value estimates | [`gae.check_arrays`](docs/frameworks.md#advantages-from-a-value-function) | GAE and returns across episode boundaries, time limits, and padding |
 | Grouped samples | [`grpo.check_arrays`](docs/frameworks.md#advantages-from-a-group-baseline) | GRPO and RLOO baselines, scaling, and token masks |
-| A Stable-Baselines3 model factory | [`sb3.check_gae`](docs/README.md#stable-baselines3) | Raw advantages after your rollout callbacks run |
+| A Stable-Baselines3 model factory | [`sb3.check_rollout`](docs/integration.md#stable-baselines3) | Raw advantages, returns and finite policy inputs for standard PPO or A2C |
 | A TRL reward function | [`trl.check_grpo`](docs/README.md#trl) | Scores for fixed answers against the advantages entering the GRPO loss |
 | Tokens from an inference engine | [`parity.check`](docs/parity.md) | The engine's log probabilities against the trainer's, token by token |
 

@@ -14,6 +14,9 @@ import sys
 from pathlib import Path
 import rewardcheck, rewardcheck.cli, rewardcheck.parity, rewardcheck.sb3, rewardcheck.trl
 from rewardcheck import rollout, sensitivity, terms
+unavailable = rewardcheck.sb3.check_rollout(lambda: None)
+assert isinstance(unavailable, rewardcheck.RolloutReport)
+assert unavailable.status == "ERROR" and unavailable.coverage["policy_inputs"] == "NOT_CHECKED"
 report = terms.check_arrays(terms={"a": [1], "b": [-1]}, rewards=[0])
 report.assert_ok(require=("sum",))
 try:

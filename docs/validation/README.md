@@ -4,6 +4,32 @@
 
 The checks below use known faults. A useful result identifies the affected sample or step and passes once the fault is repaired. Cases with too little evidence should return `UNKNOWN`.
 
+## First-rollout checks
+
+On an RTX 3090 with Torch 2.7.1+cu126, we compared two training iterations
+with and without the [live adapters](../integration.md). For all three trainers,
+parameter bytes, optimizer step counts and Python, NumPy, Torch CPU and CUDA
+random states matched. Strict mode stopped all nine injected faults before
+the first optimizer step.
+
+| Trainer | Rollout | Faults stopped |
+|---|---|---|
+| SB3 2.7.0 PPO and A2C | 8 Pendulum environments × 32 steps | Each caught NaNs hidden by NumPy masks in returns, actions and log probabilities, plus GAE recomputed with an edited bootstrap |
+| RSL-RL 6.1.0 PPO | 2,048 synthetic joint controllers × 32 steps | A single timeout flag for the whole batch, with simultaneous timeouts and true terminations |
+
+Editing only SB3's temporary bootstrap value after GAE left training unchanged.
+RSL-RL checked the full flag shape and compared numerical values in the first
+16 environments. This experiment used one process and deterministic Torch
+operations. It does not measure overhead or cover later rollouts.
+
+Run the [experiment](../../experiments/live_rollout.py) in each trainer's
+environment. Use `--device cpu` for a local run.
+
+```bash
+PYTHONPATH=src python experiments/live_rollout.py --trainer sb3 --device cuda
+PYTHONPATH=src python experiments/live_rollout.py --trainer rsl --device cuda
+```
+
 ## Platform and trainer checks
 
 The December 23, 2026 [snapshot](expansion.json) records package file hashes, environment details and individual test counts. Counts across versions include repeated tests.

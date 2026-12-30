@@ -42,7 +42,8 @@ def test_bonus_order():
 
 Pass a factory that creates a disposable model and environment on every call. It can load a trained checkpoint. Create fresh callbacks too. RewardCheck observes raw advantages after your callbacks finish one rollout, then closes the environment. The early stop can skip training-end hooks.
 
-The adapter covers on-policy algorithms using the standard rollout buffer, including PPO, A2C, RecurrentPPO, TRPO and MaskablePPO. Buffers that override the advantage calculation and off-policy algorithms return `UNKNOWN`.
+`check_gae` covers on-policy algorithms using the standard rollout buffer, including PPO, A2C, RecurrentPPO, TRPO and MaskablePPO. Buffers that override the advantage calculation and off-policy algorithms return `UNKNOWN`.
+For standard PPO or A2C, [`check_rollout`](integration.md#stable-baselines3) also checks returns, actions and log probabilities with the same validator as the live callback.
 
 ## TRL
 

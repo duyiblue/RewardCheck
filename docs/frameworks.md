@@ -52,7 +52,7 @@ Follow a test link to see where to capture the arrays.
 
 | Trainer | Arguments | Upstream test |
 |---|---|---|
-| Stable-Baselines3, sb3-contrib | [`check_gae`](../src/rewardcheck/sb3.py) captures the rollout for you. | [12 releases](../tests/test_sb3_configs.py), [107 RL Zoo configs](../tests/compat/test_zoo.py) |
+| Stable-Baselines3, sb3-contrib | [`check_rollout`](integration.md#stable-baselines3) for standard PPO or A2C, [`check_gae`](../src/rewardcheck/sb3.py) for the wider on-policy family | [12 releases](../tests/test_sb3_configs.py), [107 RL Zoo configs](../tests/compat/test_zoo.py) |
 | CleanRL `ppo*.py` | `episode_starts=dones, last_dones=next_done, last_values=next_value` | [3 published scripts](../tests/compat/test_cleanrl.py) |
 | PureJaxRL | Pass `last_values` and either `advantages` or `returns`. In `ppo.py` use `dones=traj_batch.done`. In `ppo_rnn.py` use `episode_starts=traj_batch.done, last_dones=last_done`. | [Both JAX scans](../tests/compat/test_purejaxrl.py) |
 | MAPPO | Flatten threads and agents into columns. Use `returns=returns[:-1], values=value_preds[:-1], last_values=value_preds[-1]` and the [mask rules](#mappo-episode-boundaries). | [SharedReplayBuffer with and without ValueNorm](../tests/compat/test_mappo.py) |
