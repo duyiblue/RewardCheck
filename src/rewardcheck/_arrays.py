@@ -41,6 +41,27 @@ def _plain(x: Any) -> Any:
     return [_plain(item) for item in x] if isinstance(x, (list, tuple)) else x
 
 
+def _shared(a: Any, b: Any) -> bool:
+    """Catch obvious aliases, including tensor.detach() and same-origin array views.
+
+    Different starting addresses do not establish that two captures are independent.
+    """
+    if a is b:
+        return isinstance(a, list) or hasattr(a, "tolist")
+
+    def address(x: Any) -> Any:
+        pointer = getattr(x, "data_ptr", None)
+        if callable(pointer):
+            return pointer()
+        data = getattr(x, "__array_interface__", {}).get("data")
+        return data[0] if isinstance(data, tuple) and data else None
+
+    if str(getattr(a, "device", "cpu")) != str(getattr(b, "device", "cpu")):
+        return False
+    start = address(a)
+    return bool(start) and start == address(b)
+
+
 def _coarse(name: str, x: Any) -> str:
     """A list of tensor scalars still carries the storage precision of its elements."""
     if isinstance(x, (list, tuple)):

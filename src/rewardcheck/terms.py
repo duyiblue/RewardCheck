@@ -1,0 +1,455 @@
+"""Inspect and reconcile additive contributions recorded at one reward boundary."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Collection, Iterator, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
+
+from ._arrays import Grid, _cell_problem, _coarse, _dims, _grid, _plain, _shared
+from .report import Finding, Report
+
+Spot = tuple[int, int]  # time, environment
+Values = tuple[tuple[float | None, ...], ...]
+
+
+@dataclass(frozen=True)
+class Payment:
+    """Expect a payment in the given direction exactly on the independent event steps."""
+
+    eligible: Any
+    direction: str = "positive"
+
+
+@dataclass(frozen=True)
+class Stats:
+    """Population statistics over valid transitions. None means the denominator was absent."""
+
+    mean: float
+    mean_abs: float
+    std: float
+    abs_share: float | None
+    peak: float
+    peak_at: Spot
+    epsilon: float
+    active: int
+    valid: int
+    active_mean_abs: float | None
+    active_peak: float | None
+    dominant: int
+    episodes_hit: int | None
+    episodes: int | None
+    paid: int | None
+    eligible: int | None
+
+
+@dataclass(frozen=True)
+class Table(Mapping[str, Stats]):
+    """Descriptive statistics, without an assertion about the trainer."""
+
+    rows: Mapping[str, Stats]
+    findings: tuple[Finding, ...] = ()
+
+    def __getitem__(self, key: str) -> Stats:
+        return self.rows[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __str__(self) -> str:
+        def ratio(x: int | None, n: int | None) -> str:
+            return "-" if n is None else f"{x}/{n}"
+
+        lines = [
+            [
+                "term",
+                "mean",
+                "mean abs",
+                "std",
+                "abs share",
+                "active",
+                "eps",
+                "active abs",
+                "peak @ (t,env)",
+                "dominant",
+                "episodes",
+                "paid",
+            ]
+        ]
+        for name, s in self.items():
+            share = "-" if s.abs_share is None else f"{s.abs_share:.3%}"
+            lines.append(
+                [
+                    name,
+                    f"{s.mean:.5g}",
+                    f"{s.mean_abs:.5g}",
+                    f"{s.std:.5g}",
+                    share,
+                    ratio(s.active, s.valid),
+                    f"{s.epsilon:g}",
+                    "-" if s.active_mean_abs is None else f"{s.active_mean_abs:.5g}",
+                    f"{s.peak:.5g} @ {s.peak_at}",
+                    ratio(s.dominant, s.valid),
+                    ratio(s.episodes_hit, s.episodes),
+                    ratio(s.paid, s.eligible),
+                ]
+            )
+        widths = [max(map(len, col)) for col in zip(*lines, strict=True)]
+        text = [
+            "  ".join(x.ljust(n) for x, n in zip(row, widths, strict=True)).rstrip()
+            for row in lines
+        ]
+        return "\n".join([*text, *map(str, self.findings[:5])])
+
+
+@dataclass(frozen=True)
+class Result(Report):
+    """Totals and absolute summation error bounds are time-major, with None at skipped cells."""
+
+    metrics: Table = Table(MappingProxyType({}))
+    totals: Values = ()
+    tolerance: Values = ()
+
+    @property
+    def next_probe(self) -> str:
+        """Suggest a capture point without changing the verdict."""
+        status = self.status
+        if self.ok:
+            return ""
+        if any(f.status == status and f.check == "reward_payment" for f in self.findings):
+            return "Compare eligible events with payments at the same step, including resets."
+        if status == "FAIL":
+            return (
+                "Read the signed contributions and total on the same side of scaling or clipping."
+            )
+        return "Check grid shapes, active steps, precision and the configured term names."
+
+    @property
+    def coverage(self) -> dict[str, str]:
+        return {
+            name: Report(group).status
+            if (group := tuple(f for f in self.findings if f.check == check))
+            else "NOT_CHECKED"
+            for name, check in (("sum", "reward_sum"), ("payments", "reward_payment"))
+        }
+
+
+def _where(spot: Spot) -> str:
+    return f"env={spot[1]} t={spot[0]}"
+
+
+def _unknown(reason: str, check: str = "reward_input") -> Finding:
+    return Finding("UNKNOWN", check, reason=reason)
+
+
+class _Batch:
+    """Convert each grid once. Missing cells must never become zero contributions."""
+
+    def __init__(
+        self, parts: Mapping[str, Any], mask: Any, time_major: bool, precision: str | None = None
+    ):
+        self.problems: list[Finding] = []
+        self.time_major = time_major
+        self.spots: list[Spot] = []
+        self.parts: dict[str, Grid] = {}
+        self.steps = self.envs = 0
+        self.single = precision == "float32"
+        self.coarse = False
+        self.sources = parts
+        if (
+            not isinstance(parts, Mapping)
+            or not parts
+            or not all(isinstance(k, str) and k.strip() for k in parts)
+        ):
+            self.problems.append(_unknown("supply at least one named contribution"))
+            return
+        raw = {name: _plain(x) for name, x in parts.items()}
+        dims = _dims(next(iter(raw.values())), time_major)
+        if dims is None or not isinstance(time_major, bool):
+            self.problems.append(_unknown("use nonempty scalar grids and a boolean time_major"))
+            return
+        self.steps, self.envs = dims
+        self.spots = [(t, e) for t in range(self.steps) for e in range(self.envs)]
+        if mask is not None:
+            keep = self.read("mask", _plain(mask), flag=True)
+            if not keep or self.problems:
+                self.spots = []
+                return
+            self.spots = [(t, e) for t, e in self.spots if keep[t][e]]
+        if not self.spots:
+            self.problems.append(_unknown("no valid step to check"))
+            return
+        for name, x in raw.items():
+            if why := _coarse(name, parts[name]):
+                self.coarse = True
+                self.problems.append(_unknown(why))
+            if grid := self.read(name, x, check="reward_sum"):
+                self.parts[name] = grid
+
+    def read(
+        self, name: str, x: Any, *, flag: bool = False, check: str = "reward_input"
+    ) -> Grid | None:
+        grid = _grid(x, self.steps, self.envs, self.time_major)
+        if grid is None:
+            self.problems.append(_unknown(f"{name} needs steps={self.steps} envs={self.envs}"))
+            return None
+        for t, e in self.spots:
+            status, why = _cell_problem(grid[t][e], flag)
+            if not status and self.single and not flag and 0 < abs(grid[t][e]) <= 2.0**-150:
+                status, why = "UNKNOWN", "rounds to zero in float32"
+            if status:
+                self.problems.append(Finding(status, check, _where((t, e)), reason=f"{name} {why}"))
+                grid[t][e] = None
+        return grid
+
+    def episodes(self, starts: Any, dones: Any) -> list[list[Spot]] | None:
+        if starts is None and dones is None:
+            return None
+        before = len(self.problems)
+        end = self.read("dones", _plain(dones), flag=True)
+        begin = None if starts is None else self.read("episode_starts", _plain(starts), flag=True)
+        if not end or len(self.problems) > before:
+            return None
+        complete: list[list[Spot]] = []
+        current: dict[int, list[Spot]] = {}
+        last: dict[int, int] = {}
+        for t, e in self.spots:
+            # A boundary hidden inside padding cannot establish a complete episode.
+            adjacent = last.get(e) == t - 1
+            if not adjacent:
+                current.pop(e, None)
+            first = bool(begin[t][e]) if begin else adjacent and bool(end[t - 1][e])
+            if begin and adjacent and first != bool(end[t - 1][e]):
+                self.problems.append(_unknown(f"episode boundaries disagree at {_where((t, e))}"))
+                return None
+            if first:
+                current[e] = []
+            if e in current:
+                current[e].append((t, e))
+                if end[t][e]:
+                    complete.append(current.pop(e))
+            last[e] = t
+        return complete
+
+    def payment(self, name: str, rule: Payment, eps: float) -> tuple[int | None, int | None]:
+        check = "reward_payment"
+        if not isinstance(rule, Payment) or rule.direction not in ("positive", "negative"):
+            self.problems.append(_unknown(f"{name} needs a positive or negative Payment", check))
+            return None, None
+        if _shared(rule.eligible, self.sources[name]):
+            self.problems.append(_unknown(f"{name} needs an independent event capture", check))
+            return None, None
+        before = len(self.problems)
+        event = self.read(f"{name} eligibility", _plain(rule.eligible), flag=True, check=check)
+        if event is None:
+            self.problems.append(_unknown(f"{name} needs independent event flags", check))
+            return None, None
+        paid = eligible = 0
+        sign = 1 if rule.direction == "positive" else -1
+        for t, e in self.spots:
+            if event[t][e] is None:
+                continue
+            due, amount = bool(event[t][e]), self.parts[name][t][e]
+            eligible += due
+            if due and sign * amount > eps:
+                paid += 1
+            elif due or abs(amount) > eps:
+                why = f"expected a {rule.direction} payment" if due else "unexpected payment"
+                self.problems.append(
+                    Finding("FAIL", check, _where((t, e)), observed=amount, reason=f"{name}: {why}")
+                )
+        if any(event[t][e] is None for t, e in self.spots):
+            return None, None
+        if not eligible:
+            self.problems.append(_unknown(f"{name} had no payment opportunities", check))
+        elif len(self.problems) == before:
+            self.problems.append(
+                Finding("PASS", check, reason=f"{name} paid on {paid}/{eligible} eligible steps")
+            )
+        return paid, eligible
+
+    def table(
+        self, epsilon: Any, starts: Any, dones: Any, payments: Mapping[str, Payment] | None
+    ) -> Table:
+        rules = {} if payments is None else payments
+        rows: dict[str, Stats] = {}
+        episodes = self.episodes(starts, dones) if self.spots else None
+        if not isinstance(rules, Mapping):
+            self.problems.append(_unknown("payments must map terms to rules", "reward_payment"))
+            rules = {}
+        if isinstance(epsilon, Mapping) and epsilon.keys() - self.parts.keys():
+            self.problems.append(_unknown("epsilon names an unrecorded term"))
+        values = {name: [g[t][e] for t, e in self.spots] for name, g in self.parts.items()}
+        values = {name: v for name, v in values.items() if None not in v}
+        # Scale before squaring and summing so large, finite inputs still have usable statistics.
+        scale = max((abs(x) for v in values.values() for x in v), default=0) or 1.0
+        mass = [
+            math.fsum(abs(x) / scale for x in cell) for cell in zip(*values.values(), strict=True)
+        ]
+        total = math.fsum(mass)
+        for name, v in values.items():
+            eps = _plain(epsilon.get(name, 0.0) if isinstance(epsilon, Mapping) else epsilon)
+            if _cell_problem(eps, False)[0] or eps < 0:
+                self.problems.append(_unknown(f"{name} needs a finite, nonnegative epsilon"))
+                continue
+            active = [abs(x) for x in v if abs(x) > eps]
+            peak = max(range(len(v)), key=lambda i: abs(v[i]))
+            local = abs(v[peak]) or 1.0
+            unit = [x / local for x in v]
+            mean = math.fsum(unit) / len(v)
+            std = math.sqrt(math.fsum((x - mean) ** 2 for x in unit) / len(v))
+            hits = sum(
+                any(abs(self.parts[name][t][e]) > eps for t, e in episode)
+                for episode in episodes or ()
+            )
+            paid, eligible = self.payment(name, rules[name], eps) if name in rules else (None, None)
+            rows[name] = Stats(
+                mean=mean * local,
+                mean_abs=math.fsum(map(abs, unit)) / len(v) * local,
+                std=min(std, 1.0) * local,
+                abs_share=math.fsum(abs(x) / scale for x in v) / total if total else None,
+                peak=abs(v[peak]),
+                peak_at=self.spots[peak],
+                epsilon=eps,
+                active=len(active),
+                valid=len(v),
+                active_mean_abs=math.fsum(x / local for x in active) / len(active) * local
+                if active
+                else None,
+                active_peak=max(active, default=None),
+                dominant=sum(2 * abs(x / scale) > m for x, m in zip(v, mass, strict=True)),
+                episodes_hit=hits if episodes is not None else None,
+                episodes=len(episodes) if episodes is not None else None,
+                paid=paid,
+                eligible=eligible,
+            )
+        for name in rules.keys() - rows.keys():
+            self.problems.append(_unknown(f"no usable term for {name}", "reward_payment"))
+        return Table(MappingProxyType(rows), tuple(f for f in self.problems if f.status != "PASS"))
+
+    def reconcile(
+        self, rewards: Any, precision: str, resolution: float
+    ) -> tuple[list[Finding], Values, Values]:
+        check = "reward_sum"
+        if (
+            precision not in ("float32", "float64")
+            or _cell_problem(resolution, False)[0]
+            or resolution <= 0
+        ):
+            return [_unknown("choose float32 or float64 and a positive resolution", check)], (), ()
+        if rewards is None:
+            return [_unknown("record the independent reward total", check)], (), ()
+        if why := _coarse("rewards", rewards):
+            return [_unknown(why, check)], (), ()
+        actual = self.read("rewards", _plain(rewards), check=check)
+        if not actual:
+            return [_unknown("total rewards have the wrong shape", check)], (), ()
+        unit = 2.0 ** (-24 if precision == "float32" else -53)
+        # n-1 additions and a rounding allowance for recorded inputs and the output.
+        nu = (len(self.parts) + 1) * unit
+        bound = nu / (1 - nu) if nu < 1 else math.inf
+        subnormal = (len(self.parts) + 1) * 2.0**-150 if precision == "float32" else 0.0
+        sums: Grid = [[None] * self.envs for _ in range(self.steps)]
+        errors: Grid = [[None] * self.envs for _ in range(self.steps)]
+        found: list[Finding] = []
+        for t, e in self.spots:
+            amounts = [g[t][e] for g in self.parts.values()]
+            seen = actual[t][e]
+            where = _where((t, e))
+            if seen is None or None in amounts:
+                found.append(Finding("UNKNOWN", check, where, reason="incomplete cell"))
+                continue
+            try:
+                expected = math.fsum(amounts)
+                magnitude = math.fsum(map(abs, amounts))
+                tol = bound * magnitude + (subnormal if magnitude else 0.0)
+            except OverflowError:
+                found.append(Finding("UNKNOWN", check, where, reason="sum exceeds numerical range"))
+                continue
+            sums[t][e], errors[t][e] = expected, tol
+            if (
+                precision == "float32"
+                and max(abs(expected), abs(seen), *map(abs, amounts)) > 3.40282347e38
+            ):
+                found.append(Finding("UNKNOWN", check, where, reason="outside float32 range"))
+            elif abs(expected - seen) > tol:
+                why = f"sum differs from recorded reward beyond {tol:.3g}, check units and missing terms"
+                found.append(Finding("FAIL", check, where, expected, seen, why))
+            elif tol > resolution:
+                why = f"roundoff up to {tol:.3g} exceeds resolution {resolution:g}"
+                found.append(Finding("UNKNOWN", check, where, expected, seen, why))
+        if not found:
+            found.append(Finding("PASS", check, reason=f"{len(self.spots)} additive rewards match"))
+        return found, tuple(map(tuple, sums)), tuple(map(tuple, errors))
+
+
+def describe(
+    *,
+    terms: Mapping[str, Any],
+    mask: Any = None,
+    time_major: bool = True,
+    epsilon: float | Mapping[str, float] = 0.0,
+    episode_starts: Any = None,
+    dones: Any = None,
+    payments: Mapping[str, Payment] | None = None,
+) -> Table:
+    """Describe the recorded subset. Supply starts and dones to count complete episodes."""
+    batch = _Batch(terms, mask, time_major)
+    return batch.table(epsilon, episode_starts, dones, payments)
+
+
+def check_arrays(
+    *,
+    terms: Mapping[str, Any],
+    rewards: Any = None,
+    mask: Any = None,
+    time_major: bool = True,
+    epsilon: float | Mapping[str, float] = 0.0,
+    episode_starts: Any = None,
+    dones: Any = None,
+    payments: Mapping[str, Payment] | None = None,
+    complete: bool = True,
+    additive: bool = True,
+    expected_terms: Collection[str] | None = None,
+    precision: str = "float32",
+    resolution: float = 1e-3,
+    source: str = "arrays",
+) -> Result:
+    """Compare a complete set of signed, weighted contributions with an independent total.
+
+    Pass complete=False for a subset, or expected_terms to check the configured roster.
+    Set additive=False when the stage applies an unaccounted nonlinear transform.
+    Resolution caps tolerated summation error in reward units. Optional payment flags say
+    exactly which valid steps owe a nonzero reward of the requested sign.
+    """
+    batch = _Batch(terms, mask, time_major, precision)
+    table = batch.table(epsilon, episode_starts, dones, payments)
+    boundary = f"{source}, additive rewards, {len(batch.spots)} valid steps, {precision}"
+    why = ""
+    if complete is not True or not batch.parts or len(batch.parts) != len(terms):
+        why = "need the complete set of additive contributions"
+    elif additive is not True:
+        why = "capture a subtotal before clipping or normalization"
+    elif any(_shared(rewards, x) for x in terms.values()):
+        why = "record total rewards independently of the contributions"
+    elif expected_terms is not None and (
+        not isinstance(expected_terms, Collection)
+        or isinstance(expected_terms, str)
+        or not all(isinstance(k, str) for k in expected_terms)
+        or len(expected_terms) != len(batch.parts)
+        or set(expected_terms) != batch.parts.keys()
+    ):
+        why = "recorded terms differ from expected_terms"
+    elif batch.coarse:
+        why = "capture full precision contributions before comparing"
+    if why:
+        return Result((*batch.problems, _unknown(why, "reward_sum")), boundary, metrics=table)
+    findings, totals, tolerance = batch.reconcile(rewards, precision, resolution)
+    return Result(
+        (*batch.problems, *findings), boundary, metrics=table, totals=totals, tolerance=tolerance
+    )
