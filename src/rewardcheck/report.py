@@ -1,6 +1,7 @@
 """Immutable, framework-free findings with fail-closed pytest semantics."""
 
 import os
+from collections.abc import Collection
 from dataclasses import dataclass
 
 _ORDER = ("ERROR", "FAIL", "UNKNOWN", "PASS")
@@ -48,6 +49,32 @@ class Report:
     @property
     def ok(self) -> bool:
         return self.status == "PASS"
+
+    def assert_ok(self, *, require: Collection[str] = ()) -> None:
+        """Require PASS overall and on every named part of this result's coverage.
+
+        An unsupported name is a configuration error. A supported but unmeasured
+        check fails the assertion. This also runs under python -O.
+        """
+        if isinstance(require, (str, bytes)) or not isinstance(require, Collection):
+            raise TypeError("require must be a collection of coverage names, e.g. ('sum',)")
+        coverage = getattr(self, "coverage", {}) if len(require) else {}
+        missing = []
+        for name in require:
+            if not isinstance(name, str) or name not in coverage:
+                choices = ", ".join(coverage) or "none"
+                raise ValueError(f"unknown coverage {name!r} (available: {choices})")
+            if coverage[name] != "PASS":
+                missing.append(f"{name}={coverage[name]}")
+        if self.ok and not missing:
+            return
+        message = str(self)
+        if missing:
+            message = f"Required coverage did not pass ({', '.join(missing)})\n{message}"
+        probe = getattr(self, "next_probe", "")
+        if probe and probe not in message:
+            message += f"\n  next: {probe}"
+        raise AssertionError(message)
 
     def __str__(self) -> str:
         shown = [f for f in self.findings if f.status != "PASS"] or list(self.findings)
