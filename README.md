@@ -20,6 +20,28 @@
 - **Framework-agnostic.** Pass Python lists, NumPy arrays, JAX arrays, or PyTorch tensors.
 - **Algorithm-agnostic.** Checks follow the estimator. PPO, A2C, and MAPPO can share one GAE test.
 
+## Check the training run you already launch
+
+Wrap your existing **Stable-Baselines3** PPO or A2C callbacks once. Keep the same training command.
+
+```python
+from rewardcheck.sb3 import FirstRollout
+
+model.learn(total_timesteps=1_000_000, callback=FirstRollout(callbacks))
+```
+
+Use `FirstRollout()` if you have no callbacks. RewardCheck reads the first complete rollout
+after your callbacks run, checks raw advantages and returns, then leaves later rollouts alone.
+By default it reports problems and training continues. Use `strict=True` to stop before
+the first update unless the check passes.
+
+| Your project | One-time setup |
+|---|---|
+| SB3 PPO or A2C | [Wrap the callbacks](docs/integration.md#stable-baselines3) |
+| RSL-RL 6.1.0 PPO | [Change one config field](docs/integration.md#rsl-rl) |
+| CleanRL PPO | [Insert a first-batch check](examples/integration/cleanrl_ppo.py.txt) |
+| TRL scorer, SB3 callback or custom simulator | [Copy one pytest test into your project](examples/integration/README.md) |
+
 ## Quickstart
 
 The array checks run on **Python 3.10+** with **zero runtime dependencies**. No GPU or LLM calls required.
@@ -48,7 +70,7 @@ print(report.findings[0])
 FAIL gae_local env=0 t=1 expected=6 observed=5 delta=-1 check reward timing and episode boundaries
 ```
 
-At step 1, the reward and the next advantage sum to **6**. The trainer stored **5**. Apply the bonus before computing advantages, rerun with `[7, 6, 3]`, and keep `assert report.ok, report` in CI.
+At step 1, the reward and the next advantage sum to **6**. The trainer stored **5**. Apply the bonus before computing advantages, rerun with `[7, 6, 3]`, and keep `report.assert_ok()` in CI.
 
 ### What if the reward was already wrong before GAE?
 

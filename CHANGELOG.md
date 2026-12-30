@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### First-rollout checks and project tests
+
+- Check raw GAE and returns in an existing SB3 PPO or A2C run with [FirstRollout](docs/integration.md#stable-baselines3). The original rollout callbacks run before the final comparison.
+- Enable [CheckedPPO](docs/integration.md#rsl-rl) through the standard RSL-RL 6.1.0 algorithm configuration. Both live adapters report once and can block the first update in strict mode.
+- Call `report.assert_ok()` in tests and optionally require named coverage. [Downstream templates](examples/integration/README.md) cover SB3, TRL, reward terms and a CleanRL training loop.
+
 ### Reward terms and parallel rollouts
 
 - Inspect signed contributions and compare each step with the recorded total using [`terms`](docs/robotics.md). Independent event flags can catch a missing payment even when the total and its components agree.
