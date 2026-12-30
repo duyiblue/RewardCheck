@@ -13,6 +13,17 @@ def debugging() -> bool:
     return os.environ.get("REWARDCHECK_DEBUG", "") not in ("", "0")
 
 
+def _requirements(require: Collection[str], available: Collection[str]) -> tuple[str, ...]:
+    if isinstance(require, (str, bytes)) or not isinstance(require, Collection):
+        raise TypeError("require must be a collection of coverage names, e.g. ('sum',)")
+    names = tuple(require)
+    for name in names:
+        if not isinstance(name, str) or name not in available:
+            choices = ", ".join(available) or "none"
+            raise ValueError(f"unknown coverage {name!r} (available: {choices})")
+    return names
+
+
 @dataclass(frozen=True)
 class Finding:
     status: str
@@ -42,8 +53,8 @@ class Report:
         ranks = [_ORDER.index(f.status) if f.status in _ORDER else 0 for f in self.findings]
         return _ORDER[min(ranks)] if ranks else "UNKNOWN"
 
-    def _check_status(self, name: str) -> str:
-        group = tuple(f for f in self.findings if f.check == name)
+    def _check_status(self, *names: str) -> str:
+        group = tuple(f for f in self.findings if f.check in names)
         return Report(group).status if group else "NOT_CHECKED"
 
     @property
@@ -56,14 +67,9 @@ class Report:
         An unsupported name is a configuration error. A supported but unmeasured
         check fails the assertion. This also runs under python -O.
         """
-        if isinstance(require, (str, bytes)) or not isinstance(require, Collection):
-            raise TypeError("require must be a collection of coverage names, e.g. ('sum',)")
-        coverage = getattr(self, "coverage", {}) if len(require) else {}
+        coverage = getattr(self, "coverage", {})
         missing = []
-        for name in require:
-            if not isinstance(name, str) or name not in coverage:
-                choices = ", ".join(coverage) or "none"
-                raise ValueError(f"unknown coverage {name!r} (available: {choices})")
+        for name in _requirements(require, coverage):
             if coverage[name] != "PASS":
                 missing.append(f"{name}={coverage[name]}")
         if self.ok and not missing:

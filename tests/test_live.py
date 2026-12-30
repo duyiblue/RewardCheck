@@ -16,7 +16,8 @@ def test_once_and_only_once_even_after_a_second_request(capsys):
     report = Report((Finding("PASS", "gae_local"),), "rollout=1 steps=10")
     guard.run(lambda: report)
     guard.run(lambda: pytest.fail("ran twice"))
-    assert guard.report is report and not guard.pending
+    assert guard.report.findings == report.findings and not guard.pending
+    assert guard.report.coverage["gae"] == "PASS"
     assert capsys.readouterr().out.splitlines() == ["RewardCheck trainer PASS [rollout=1 steps=10]"]
 
 
@@ -102,3 +103,34 @@ def test_broken_logging_cannot_abort_training_or_lose_the_report(
         guard.run(lambda: Report((Finding(status, "returns"),)))
         guard.run(lambda: pytest.fail("logging failure triggered another check"))
     assert guard.report.status == status
+
+
+@pytest.mark.parametrize("bad", ["gae", None, {"wrong": 1}, ["typo"], [False]])
+def test_live_require_is_checked_before_capture(bad):
+    with pytest.raises((TypeError, ValueError), match="require|coverage"):
+        LiveCheck("SB3", strict=False, require=bad)
+
+
+def test_incomplete_policy_inputs_are_not_coverage(capsys):
+    from rewardcheck import RolloutReport
+
+    request = ["policy_inputs"]
+    guard = LiveCheck("SB3", strict=False, require=request)
+    request.clear()
+    guard.run(lambda: Report((Finding("PASS", "actions"), Finding("PASS", "gae_local"))))
+    assert isinstance(guard.report, RolloutReport)
+    assert guard.report.status == "UNKNOWN"
+    assert guard.report.coverage["gae"] == "PASS"
+    assert guard.report.coverage["policy_inputs"] == "UNKNOWN"
+    assert "required policy_inputs=UNKNOWN" in capsys.readouterr().err
+
+
+def test_missing_coverage_does_not_hide_a_fault():
+    guard = LiveCheck("SB3", strict=True, require=("observations", "policy_inputs"))
+    with pytest.raises(RewardCheckError) as raised:
+        guard.run(lambda: Report((Finding("FAIL", "log_probs", "env=3 t=1"),)))
+    report = raised.value.report
+    assert report.status == report.coverage["policy_inputs"] == "FAIL"
+    assert report.coverage["observations"] == "NOT_CHECKED"
+    assert "required observations=NOT_CHECKED" in str(raised.value)
+    assert "FAIL log_probs env=3 t=1" in str(raised.value)
