@@ -1,0 +1,4 @@
+rsl-rl-lib==6.1.0
+torch==2.16.0
+pytest==9.2.0
+tensordict==0.16.1
