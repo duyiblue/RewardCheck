@@ -65,6 +65,9 @@ assert (goal.paid, goal.eligible) == (1, 1)
 - Supply signed **contributions** after applying weights and any time scaling. Use
   `[T]`, `[T, N]` or `[N, T]` with `time_major=False`. A trailing singleton is accepted.
   False mask entries are excluded even if they hold NaNs. An empty selection gives UNKNOWN.
+  A missing mask entry leaves that step unresolved. A missed payment or a bad sum on a
+  different, known valid step can still fail the batch. Read the verdict before using
+  the statistics. A term missing a valid contribution has no row in the table.
 - `mean`, `mean_abs` and population `std` measure direction, size and variation.
   `abs_share` divides each sum of magnitudes by the sum across terms. It is undefined
   when all contributions are zero. `dominant` counts steps where the magnitude exceeds
@@ -102,8 +105,11 @@ assert (goal.paid, goal.eligible) == (1, 1)
 The per-cell reference uses `math.fsum`. The tolerance for n terms uses
 `k / (1 - k) * sum(abs(contribution))`, with `k = (n + 1) * u` and unit roundoff
 `u = 2**-24` for float32 or `2**-53` for float64. Float32 also allows subnormal
-rounding. A nonzero contribution that would round to zero gives UNKNOWN. Choose `precision` for the actual accumulation. Set `resolution` to the
-largest acceptable error in reward units, by default 0.001. A discrepancy beyond the
+rounding. A nonzero contribution that would round to zero gives UNKNOWN. Choose
+`precision` for the actual accumulation. Keep FP32 reward records even under autocast.
+Casting a half-precision log back to float32 cannot recover lost bits. Finite FP16 and
+BF16 totals give UNKNOWN, while a NaN on a known valid step fails. Set `resolution` to
+the largest acceptable error in reward units, by default 0.001. A discrepancy beyond the
 bound fails. A match requiring a larger bound than the chosen resolution is UNKNOWN.
 `report.totals` and `report.tolerance` retain time-major grids with skipped cells set
 to `None`. Shared bugs in weights and cancelling errors can survive an exact match.
@@ -150,10 +156,15 @@ Use unique integers or a flat list of Python four-tuples. Freeze the actor input
 `env.step` using a copy or clone. Read back the buffer with its own action IDs after
 writing. Select a few fixed environments for consecutive steps and copy whole arrays to
 the host after capture. A shared mutable reference can lose the old frame before checking.
-Use `tensor.detach().clone()` for a tensor. The checker flags obvious shared references
-and matching storage addresses. Distinct starting addresses can still overlap.
-Compare the same predetermined preprocessing stage on each side. Check privileged critic
-inputs separately. Each array starts with the sample dimension and retains its feature axes.
+Use `tensor.detach().clone()` for a tensor. The checker detects shared mutable rows and
+overlapping dense NumPy and Torch views, including shifted windows and lists of views.
+Disjoint columns in the same allocation are allowed. An overlap anywhere in the supplied
+views can block a PASS, even if some rows are masked. A visible contradiction still fails.
+Copying both sides after the simulator overwrote a frame can erase all evidence of the bug.
+
+Compare the same preprocessing stage on each side. Check privileged critic inputs
+separately. Each array starts with the sample dimension and retains its feature axes.
+For nested TensorDict observations, select one group or use `flatten_keys()` on both sides.
 
 Order can differ. A mismatch identifies the first field and feature index and may name a
 matching frame elsewhere. Repeated or absent IDs make pairing ambiguous. Numeric comparisons
@@ -195,14 +206,69 @@ or inactive agents. Capture consumed IDs **after** selection. An upstream mask a
 cannot establish loss membership. Repeated weights are compared as a multiset per ID.
 If padding has zero weight but still increases the divisor, only a separate denominator
 check can detect that error. Omitted optional checks show `NOT_CHECKED` in `coverage`.
-Requesting a comparison with one side missing gives UNKNOWN.
+Requesting a comparison with one side missing gives UNKNOWN. A nonfinite observed
+weight or divisor can still fail independently.
+
+Read the divisor from the reduction itself. For example, RSL-RL 6.1.0 averages the RND
+squared error across every embedding element. With 12 actions and four outputs per
+action, the expected divisor is 48. Averaging over 18 padded rows would give 72.
 
 ## Reproduce the integrations
 
-The [RSL-RL 6.1.0 tests](../tests/compat/test_rsl_rl.py) run a real CPU PPO runner on
-a synthetic vector environment. They freeze the actor input, reconcile intrinsic and
-timeout rewards, and follow 12 action IDs through 18 padded slots. They inspect
-both RND networks after masking and stop before the optimizer step.
+### PPO timeouts and recurrent training
+
+The [Pendulum-v1 PPO tests](../tests/test_robotics_sb3.py) use two SB3 environments
+with time limits of three and five actions. A callback saves the raw reward and the
+terminal observation before SB3 adds the timeout adjustment. Replacing the terminal
+observation with a reset frame at `env=0 t=5` leaves the stored GAE consistent. Comparing
+the original components to the stored reward catches that exact step. So does checking
+raw rewards with `truncation="bootstrap"` and the independently measured next values.
+The healthy run also replays each term removal through SB3's rollout buffer.
+
+The [RSL-RL 6.1.0 tests](../tests/compat/test_rsl_rl.py) use a CPU PPO runner on a
+synthetic vector environment. They reconcile intrinsic and timeout rewards, trace
+12 actions through 18 padded slots and check both RND networks after masking.
+Two training runs each complete two rollout iterations with a GRU and uneven minibatches.
+Freezing the actor input before each step detects an environment that overwrites its
+observation array in place on both iterations.
+
+The [Brax test](../tests/compat/test_brax.py) compares each removal with a fresh call
+to `compute_gae` on JAX arrays. Pass its value targets as `returns` with
+`truncation="zero"`. Its other output is a one-step policy advantage.
+
+Run these in their respective [trainer environments](../CONTRIBUTING.md).
+
+```bash
+python -m pytest -q -m sb3 tests/test_robotics_sb3.py
+python -m pytest -q -m compat tests/compat/test_rsl_rl.py
+python -m pytest -q -m compat tests/compat/test_brax.py
+```
+
+### CUDA and mixed precision
+
+The [Torch probe](../experiments/robotics_torch.py) runs a synthetic single-joint
+controller on 2,048 parallel states for 32 steps. It uses FP16 autocast for inference
+on CUDA and FP32 rewards and targets. It checks all 65,536 rewards, samples 16 slots
+for frame matching, audits a shuffled policy loss and completes one Adam step.
+Run in an environment with RewardCheck and PyTorch installed.
+
+```bash
+python experiments/robotics_torch.py --device cuda
+python experiments/robotics_torch.py --device cpu
+```
+
+On one TITAN V with PyTorch 2.7.1, all 3,328 completion payments matched. The largest
+absolute difference between reported advantage deltas and full Torch recomputations
+was `4.17e-7`. Dropping a payment before recomputing GAE left GAE consistent and failed
+the reward check only at `env=142 t=17`. The probe also rejects a stale frame, a wrong
+loss divisor and nonfinite half-precision totals.
+
+Reward validation, independent replays and fault injections together took 3.76 seconds
+on that worker. The Python checks materialize arrays on the host. For frequent monitoring,
+select a small fixed set of environments on device and validate after each sampled
+rollout. This timing does not estimate the overhead of instrumenting every training step.
+
+### MuJoCo physics
 
 The [Ant-v5 probe](../experiments/robotics_ant.py) uses MuJoCo physics and a seeded
 random controller. It runs a regular rollout, a test wrapper paying for crossing a
@@ -215,7 +281,7 @@ data integrity, without training a policy or controlling physical hardware.
 uv run --python 3.11 --with 'gymnasium[mujoco]==1.4.0' --with 'mujoco==4.2.0' --with 'numpy==2.4.6' python experiments/robotics_ant.py
 ```
 
-### One measured CPU run
+#### One measured CPU run
 
 On a Linux CPU worker with Python 3.11, all three seeded runs matched at the reward
 and observation boundaries. The wrapper recorded 19 payments in 19 opportunities.
