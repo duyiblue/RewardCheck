@@ -14,7 +14,7 @@
 
 # A General-Purpose RL Training Checker
 
-**RewardCheck** finds silent bugs in reinforcement learning before the first optimizer step. Give it a batch from a robot simulator, a multi-agent game, or an LLM trainer. It pinpoints the step or sample where the trainer's returns or advantages disagree with the recorded rewards. If a separate inference engine writes the rollouts, it also finds the token where [engine and trainer disagree about the policy](#engine-and-trainer-parity).
+**RewardCheck** finds silent bugs in reinforcement learning before the first optimizer step. Give it a batch from a robot simulator, a multi-agent game, or an LLM trainer. It pinpoints where a reward went missing, a stored observation slipped by one step, or a trainer computed inconsistent returns or advantages. If a separate inference engine writes the rollouts, it also finds the token where [engine and trainer disagree about the policy](#engine-and-trainer-parity).
 
 - **Environment-agnostic.** Check a saved rollout without replaying the environment.
 - **Framework-agnostic.** Pass Python lists, NumPy arrays, JAX arrays, or PyTorch tensors.
@@ -49,6 +49,22 @@ FAIL gae_local env=0 t=1 expected=6 observed=5 delta=-1 check reward timing and 
 ```
 
 At step 1, the reward and the next advantage sum to **6**. The trainer stored **5**. Apply the bonus before computing advantages, rerun with `[7, 6, 3]`, and keep `assert report.ok, report` in CI.
+
+### What if the reward was already wrong before GAE?
+
+A simulator computes a success bonus and drops it from the step reward. The trainer computes perfectly consistent advantages. Check the two records independently.
+
+```python
+from rewardcheck import terms
+
+report = terms.check_arrays(
+    terms={"alive": [1, 1], "success": [0, 1]},
+    rewards=[1, 1],  # what the simulator actually returned
+)
+print(report.findings[0])  # FAIL reward_sum env=0 t=1 expected=2 observed=1
+```
+
+In the [100-environment CPU example](examples/robotics/missing_bonus.py), a bonus worth **0.1%** of the absolute reward mass changes **10%** of the raw advantages. [Run the example and check a robot rollout](docs/robotics.md).
 
 <details>
 <summary><strong>GRPO example · A zero-weight metric changes every advantage</strong></summary>
@@ -117,6 +133,9 @@ The [framework guide](docs/frameworks.md) maps training buffers to arguments for
 
 | Start with | Entry point | What it checks |
 |---|---|---|
+| Per-step reward contributions | [`terms.describe`, `terms.check_arrays`](docs/robotics.md#read-the-table) | Magnitudes, activation rates, payment events and the recorded total |
+| A fixed rollout and critic | [`sensitivity.check_arrays`](docs/robotics.md#remove-a-term-on-the-recorded-rollout) | How each additive term affects raw GAE |
+| Parallel or recurrent rollouts | [`rollout`](docs/robotics.md#match-observations-to-actions) | Actor and buffer observations, trajectory padding, sample IDs, weights and loss divisors |
 | A rollout with value estimates | [`gae.check_arrays`](docs/frameworks.md#advantages-from-a-value-function) | GAE and returns across episode boundaries, time limits, and padding |
 | Grouped samples | [`grpo.check_arrays`](docs/frameworks.md#advantages-from-a-group-baseline) | GRPO and RLOO baselines, scaling, and token masks |
 | A Stable-Baselines3 model factory | [`sb3.check_gae`](docs/README.md#stable-baselines3) | Raw advantages after your rollout callbacks run |
@@ -127,7 +146,7 @@ The [framework guide](docs/frameworks.md) maps training buffers to arguments for
 
 Only **PASS** makes `report.ok` true. [Read a report](docs/README.md#read-a-report) to distinguish a failed check from missing evidence or an execution error.
 
-A pass covers the batch and estimator you checked. Current checks cover generalized advantage estimation (GAE), λ-returns, group baselines, and the log probabilities of sampled tokens. [V-trace and off-policy targets](docs/frameworks.md#not-covered), gradients, and policy quality are outside that scope.
+A pass covers the supplied evidence for one batch. A correct sum can still use the wrong reward weights, and a correct padding mask says nothing about which rows a loss consumed. [V-trace and off-policy targets](docs/frameworks.md#not-covered), gradients, and policy quality are outside that scope.
 
 [How it works](docs/how-it-works.md) · [57 CPU configurations and CUDA checks](docs/validation/README.md) · [93 log probability bugs](docs/validation/parity-bugs.md) · [CPU timings](docs/benchmarks/README.md) · [CI](https://github.com/tomtommyyuan/RewardCheck/actions/workflows/checks.yml)
 

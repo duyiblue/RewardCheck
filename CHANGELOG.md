@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Reward terms and parallel rollouts
+
+- Inspect signed contributions and compare each step with the recorded total using [`terms`](docs/robotics.md). Independent event flags can catch a missing payment even when the total and its components agree.
+- Measure how removing each term changes raw advantages on a fixed rollout with `sensitivity.check_arrays`.
+- Match actor and buffer observations by action ID, check right padding against trajectory lengths and audit the IDs, weights and denominator a loss consumed with `rollout`.
+
 ### Array checks
 
 - Check GAE and returns directly with [`rewardcheck.gae.check_arrays`](docs/frameworks.md#advantages-from-a-value-function). Pass time limits, bootstrap values and padding masks for single-agent, multi-agent and token rollouts.
