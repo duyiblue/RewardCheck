@@ -1,4 +1,4 @@
-"""rsl_rl's own OnPolicyRunner and PPO on CPU, stopped before the first optimizer step.
+"""rsl_rl's own OnPolicyRunner and PPO on CPU, before and across optimizer steps.
 
 rsl_rl marks the step that ended an episode, folds the time-limit bootstrap into the reward
 and keeps only standardized advantages, so the raw signal is returns - values.
@@ -330,10 +330,75 @@ def test_recurrent_rnd_uses_only_real_rows_after_masking(recurrent_rollout, faul
 
     with patch.object(rnd, "compute_loss", loss), pytest.raises(Stop):
         alg.update()
-    report = rollout.check_loss("rnd", expected_ids=range(1, 13), consumed_ids=rows[rnd.predictor])
+    # MSE averages all four embedding components per action, including any padded rows.
+    report = rollout.check_loss(
+        "rnd",
+        expected_ids=range(1, 13),
+        consumed_ids=rows[rnd.predictor],
+        expected_denominator=12 * 4,
+        denominator=embeddings[rnd.predictor].numel(),
+    )
+    assert report.coverage["denominator"] == ("FAIL" if fault == "unmasked" else "PASS")
     assert report.observed == (18 if fault == "unmasked" else 12)
     if fault == "none":
         assert report.ok, report
     else:
-        wrong = {f.position for f in report.findings if f.status == "FAIL"}
+        wrong = {f.position for f in report.findings if f.check == "loss" and f.status == "FAIL"}
         assert wrong == ({"id=0"} if fault == "unmasked" else {"id=0", "id=2"})
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_recurrent_training_checks_each_rollout_before_storage_is_reused(reuse):
+    import torch
+
+    from rewardcheck import rollout
+
+    runner = make_runner(5, 13, seed=31, reuse=reuse, recurrent_rnd=True)
+    alg = runner.alg
+    alg.num_mini_batches = 3  # uneven partitions of one, two and two environments
+    before, update = digest(runner), alg.update
+    frames, steps = [], 0
+
+    def freeze(module, inputs):
+        if not torch.is_grad_enabled():  # exclude PPO's training forwards
+            frames.append(inputs[0].detach().clone())
+
+    def count_step(*args):
+        nonlocal steps
+        steps += 1
+
+    def checked_update():
+        actor = torch.cat(frames)
+        frames.clear()
+        stored = alg.storage.observations.flatten(0, 1)
+        ids = actor["row"].flatten().long()
+        report = rollout.check_observations(
+            actor, stored, actor_ids=ids, stored_ids=stored["row"].flatten().long()
+        )
+        if reuse:
+            assert report.status == "FAIL", report
+            assert report.findings[0].position == f"id={int(ids[0])} field=policy[0]"
+        else:
+            assert report.ok, report
+        batches = []
+
+        def capture(module, inputs):
+            batches.append(inputs[0][:, -1].long())  # after RND selects valid frames
+
+        with alg.rnd.predictor.register_forward_pre_hook(capture):
+            result = update()
+        assert [len(batch) for batch in batches] == [13, 26, 26] * alg.num_learning_epochs
+        loss = rollout.check_loss(
+            "rnd", expected_ids=ids.repeat(alg.num_learning_epochs), consumed_ids=torch.cat(batches)
+        )
+        assert loss.ok, loss
+        return result
+
+    with (
+        patch.object(alg, "update", checked_update),
+        alg.actor.register_forward_pre_hook(freeze),
+        alg.optimizer.register_step_post_hook(count_step),
+    ):
+        runner.learn(2)
+    assert steps == 2 * alg.num_mini_batches * alg.num_learning_epochs
+    assert digest(runner) != before

@@ -74,7 +74,10 @@ def _ids(records: Any) -> _Records | None:
             keys.append((value[0], value[1], value[2], value[3]))
         else:
             keys.append(None)
-    return None if keys and all(k is None for k in keys) else keys
+    # Explicit holes retain a known row count. An unrecognized grid has no such guarantee.
+    if all(k is None for k in keys) and any(row is not None for row in rows):
+        return None
+    return keys
 
 
 def _where(key: _ID) -> str:
@@ -103,6 +106,18 @@ def _close(a: float, b: float, atol: float, rtol: float) -> bool:
     if atol == rtol == 0:
         return a == b  # avoid rounding integer features through float
     return math.isclose(a, b, abs_tol=atol, rel_tol=rtol)
+
+
+def _nonfinite(x: Any) -> str | None:
+    """Locate a nonfinite feature when shape or ID validation prevented comparison."""
+    if isinstance(x, (list, tuple)):
+        for i, value in enumerate(x):
+            index = _nonfinite(value)
+            if index is not None:
+                return f"[{i}]{index}"
+    elif _cell_problem(x, flag=False)[0] == "FAIL":
+        return ""
+    return None
 
 
 def _difference(a: Any, b: Any, atol: float, rtol: float) -> Finding | None:
@@ -156,33 +171,36 @@ def check_observations(
             None if read is None else len(read),
         )
 
+    atol, rtol = _plain(atol), _plain(rtol)
     if not keys or not read:
-        return result(_unknown("observations", "need nonempty action IDs on both sides"))
+        issues.append(_unknown("observations", "need nonempty action IDs on both sides"))
+    left, right = _index(keys or [], "actor", issues), _index(read or [], "stored", issues)
     if any(_cell_problem(x, False)[0] or x < 0 for x in (atol, rtol)):
-        return result(_unknown("observations", "atol and rtol must be finite and nonnegative"))
-    left, right = _index(keys, "actor", issues), _index(read, "stored", issues)
+        issues.append(_unknown("observations", "atol and rtol must be finite and nonnegative"))
+        left, right = {}, {}
     if left.keys() != right.keys():
         issues.append(_unknown("observations", "the captures must cover the same action IDs"))
     if isinstance(actor, Mapping) != isinstance(stored, Mapping):
-        return result(_unknown("observations", "capture the same fields on both sides"))
-    if not isinstance(actor, Mapping):
-        actor, stored = {"obs": actor}, {"obs": stored}
-    names = list(actor.keys())
-    if not names or set(names) != set(stored.keys()):
+        issues.append(_unknown("observations", "capture the same fields on both sides"))
+        left, right = {}, {}
+    actor = actor if isinstance(actor, Mapping) else {"obs": actor}
+    stored = stored if isinstance(stored, Mapping) else {"obs": stored}
+    names = dict.fromkeys((*actor.keys(), *stored.keys()))
+    if not names or set(actor.keys()) != set(stored.keys()):
         issues.append(_unknown("observations", "need identical nonempty observation fields"))
     fields = {}
+    columns: list[tuple[str, str, Any, _Records | None]] = []
     for name in names:
-        if name not in stored:
-            continue
-        left_field, right_field = actor[name], stored[name]
+        left_field, right_field = actor.get(name), stored.get(name)
         if _shared(left_field, right_field):
             reason = f"field={name} shares a reference. Copy or clone the actor input before step"
             issues.append(_unknown("observations", reason))
         a = _plain(left_field)
         b = a if left_field is right_field else _plain(right_field)
+        columns.extend(((name, "actor", a, keys), (name, "stored", b, read)))
         if any(
             not isinstance(x, (list, tuple)) or len(x) != n
-            for x, n in ((a, len(keys)), (b, len(read)))
+            for x, n in ((a, len(keys or [])), (b, len(read or [])))
         ):
             issues.append(_unknown("observations", f"field={name} needs one row per action ID"))
             continue
@@ -229,8 +247,23 @@ def check_observations(
                     issue = replace(issue, reason=hint)
             return result(issue)
     if issues:
+        for name, side, values, ids in columns:
+            if isinstance(values, (list, tuple)):
+                for index, row in enumerate(values):
+                    feature = _nonfinite(row)
+                    if feature is not None:
+                        sample = ids[index] if ids and index < len(ids) else None
+                        pos = _where(sample) if sample is not None else f"row={index}"
+                        return result(
+                            Finding(
+                                "FAIL",
+                                "observations",
+                                f"{pos} field={name}{feature}",
+                                reason=f"{side} observation is not finite",
+                            )
+                        )
         return result()
-    return result(Finding("PASS", "observations", reason=f"{len(keys)} paired observations match"))
+    return result(Finding("PASS", "observations", reason=f"{len(left)} paired observations match"))
 
 
 def _order(check: str, expected: _Records | None, recorded: Any, count: int) -> Finding:
@@ -279,12 +312,16 @@ def check_padding(
     observed = None
     if not valid or grid is None or max(sizes) > steps:
         findings.append(_unknown("padding", "need a [T, N] mask and N integer lengths in [0, T]"))
-    else:
+    if grid is None and steps and width:
+        # One malformed time slice cannot excuse losing a real step in a complete slice.
+        grid = [(_grid([row], 1, width, True) or [[]])[0] for row in marks]
+    elif grid is not None:
         observed = 0
+    if grid is not None:
         for t, row in enumerate(grid):
             for col, value in enumerate(row):
                 pos = f"trajectory={col} t={t}"
-                active = int(t < sizes[col])
+                length = sizes[col]
                 status, why = _cell_problem(value, flag=True)
                 if status:
                     findings.append(Finding(status, "padding", pos, reason=f"mask {why}"))
@@ -292,9 +329,11 @@ def check_padding(
                 else:
                     if observed is not None:
                         observed += int(value)
-                    if value != active:
-                        why = "real action dropped" if active else "padding included"
-                        findings.append(Finding("FAIL", "padding", pos, active, value, why))
+                    if _integer(length) and 0 <= length <= steps and value != (t < length):
+                        why = "real action dropped" if t < length else "padding included"
+                        findings.append(
+                            Finding("FAIL", "padding", pos, int(t < length), value, why)
+                        )
         if not findings:
             if expected:
                 counts = f"{expected} valid actions in {steps * width} cells"
@@ -308,14 +347,22 @@ def check_padding(
         if (
             valid
             and isinstance(padded, (list, tuple))
-            and len(padded) == steps
-            and max(sizes) <= steps
-            and all(isinstance(row, (list, tuple)) and len(row) == width for row in padded)
+            and (not steps or len(padded) == steps)
+            and max(sizes) <= len(padded)
         ):
-            rows = [padded[t][j] for j, n in enumerate(sizes) for t in range(n)]
+            cells = [
+                row if isinstance(row, (list, tuple)) and len(row) == width else ()
+                for row in padded
+            ]
+            if not all(cells):
+                findings.append(_unknown("padded_ids", "expected one ID column per trajectory"))
+            rows = [
+                cells[t][j] if cells[t] else None for j, n in enumerate(sizes) for t in range(n)
+            ]
         findings.append(_order("padded_ids", original, rows, expected or 0))
     if restored_ids is not None:
-        findings.append(_order("restored_ids", original, restored_ids, expected or 0))
+        count = expected if expected is not None else len(original or ())
+        findings.append(_order("restored_ids", original, restored_ids, count))
     return Result(
         tuple(findings), "right-padded trajectories", expected=expected, observed=observed
     )
@@ -331,20 +378,28 @@ def _weights(
 ) -> Finding:
     """Repeated uses are interchangeable only within the same action ID."""
     check = "loss_weights"
+
+    def unpaired(reason: str) -> Finding:
+        if (pos := _nonfinite(recorded)) is not None:
+            return Finding("FAIL", check, f"consumed{pos}", reason="weight is not finite")
+        return _unknown(check, reason)
+
+    recorded = _plain(actual)
     if expected is None or actual is None:
-        return _unknown(check, "need both expected and consumed weights")
+        return unpaired("need both expected and consumed weights")
     groups: list[dict[_ID, list[float]]] = []
     incomplete: set[_ID] = set()
-    for ids, values in ((wanted, _plain(expected)), (seen, _plain(actual))):
+    for ids, values in ((wanted, _plain(expected)), (seen, recorded)):
         if not ids or _shape(values) != (len(ids),):
-            return _unknown(check, "need one weight per ID in both flat arrays")
+            return unpaired("need one weight per ID in both flat arrays")
         group: dict[_ID, list[float]] = {}
-        for key, weight in zip(ids, values, strict=True):
-            if key is None:
-                continue
+        for i, (key, weight) in enumerate(zip(ids, values, strict=True)):
             status, reason = _cell_problem(weight, flag=False)
             if status == "FAIL":
-                return Finding(status, check, _where(key), reason=f"weight {reason}")
+                pos = _where(key) if key is not None else f"row={i}"
+                return Finding(status, check, pos, reason=f"weight {reason}")
+            if key is None:
+                continue
             if status:
                 incomplete.add(key)
             else:
@@ -370,11 +425,11 @@ def _weights(
 def _denominator(a: Any, b: Any, atol: float, rtol: float) -> Finding:
     a, b = _plain(a), _plain(b)
     check = "denominator"
-    if _cell_problem(a, False)[0] or a <= 0 or b is None:
-        return _unknown(check, "need a positive expected divisor and the actual divisor")
     status, reason = _cell_problem(b, False)
-    if status:
+    if status == "FAIL":
         return Finding(status, check, reason=f"actual divisor {reason}")
+    if _cell_problem(a, False)[0] or a <= 0 or status:
+        return _unknown(check, "need a positive expected divisor and the actual divisor")
     if b <= 0 or not _close(a, b, atol, rtol):
         return Finding("FAIL", check, expected=a, observed=b, reason="check the reduction divisor")
     return Finding("PASS", check, reason="reduction divisor matches")
@@ -413,11 +468,18 @@ def check_loss(
         findings.append(_unknown("loss", "no uses to check"))
     else:
         target, actual = Counter(wanted), Counter(seen)
-        if None in target or None in actual:
+        required = target | actual  # maximum known multiplicity of each ID on either side
+        if None in required:
             findings.append(_unknown("loss", "missing or invalid action IDs"))
             if len(wanted) != len(seen):
                 findings.append(Finding("FAIL", "loss", "total uses", len(wanted), len(seen)))
-        for key in target | actual:
+            elif required.total() - required[None] > len(wanted):
+                findings.append(
+                    Finding(
+                        "FAIL", "loss", reason="missing IDs cannot reconcile the per-action counts"
+                    )
+                )
+        for key in required:
             if key is None:
                 continue
             # A missing label might account for a shortfall, never for too many uses.
@@ -428,6 +490,7 @@ def check_loss(
                 )
         if not findings:
             findings.append(Finding("PASS", "loss", reason=f"{len(seen)} uses match"))
+    atol, rtol = _plain(atol), _plain(rtol)
     invalid = any(_cell_problem(x, False)[0] or x < 0 for x in (atol, rtol))
     reason = "atol and rtol must be finite and nonnegative"
     if expected_weights is not None or consumed_weights is not None:

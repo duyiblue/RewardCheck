@@ -384,3 +384,117 @@ def test_an_unknown_action_does_not_hide_a_different_weight_on_a_known_one():
     assert any(f.position == "id=1" for f in report.findings if f.status == "FAIL")
     kwargs["expected_ids"] = [1, 2, None]
     assert rollout.check_loss("rnd", **kwargs).status == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "actor,stored,actor_ids,stored_ids",
+    [
+        ([None], [float("nan")], [1], [1]),
+        ([[1]], [[1, float("inf")]], [1], [1]),
+        ([1], [float("-inf")], [1], [2]),
+        ({"x": [1]}, {"x": [1], "velocity": [float("nan")]}, [1], [1]),
+        ([float("nan")], [0], [None], [None]),
+    ],
+)
+def test_nonfinite_snapshots_are_defects_even_if_the_pair_is_incomplete(
+    actor, stored, actor_ids, stored_ids
+):
+    report = rollout.check_observations(actor, stored, actor_ids=actor_ids, stored_ids=stored_ids)
+    assert report.status == "FAIL" and "finite" in str(report)
+    assert "field=" in report.findings[0].position
+
+
+def test_bad_length_cannot_hide_a_dropped_terminal_action_in_another_trajectory():
+    report = rollout.check_padding([[1, 1], [0, 0]], lengths=[2, None])
+    assert report.status == "FAIL"
+    assert "trajectory=0 t=1" in str(report)
+
+
+def test_order_is_independent_of_missing_mask_evidence():
+    report = rollout.check_padding(None, lengths=[1, 1], expected_ids=[1, 2], padded_ids=[[2, 1]])
+    assert report.coverage["padding"] == "UNKNOWN"
+    assert report.coverage["padded_ids"] == "FAIL"
+    report = rollout.check_padding([[1, 1]], lengths=None, expected_ids=[1, 2], restored_ids=[2, 1])
+    assert report.coverage["restored_ids"] == "FAIL"
+
+
+def test_an_unknown_id_can_supply_at_most_one_missing_use():
+    wrong = rollout.check_loss("policy", expected_ids=[1, 2, 3, None], consumed_ids=[None, 4, 5, 6])
+    assert wrong.status == "FAIL"
+    possible = rollout.check_loss(
+        "policy", expected_ids=[1, 2, 3, None], consumed_ids=[None, 3, 4, 1]
+    )
+    assert possible.status == "UNKNOWN"
+    assert (
+        rollout.check_loss("policy", expected_ids=[1], consumed_ids=[None, None]).status == "FAIL"
+    )
+
+
+def test_consumed_nonfinite_weight_with_a_missing_id_is_still_invalid():
+    report = rollout.check_loss(
+        "policy",
+        expected_ids=[1, 2],
+        consumed_ids=[1, None],
+        expected_weights=[1, 1],
+        consumed_weights=[1, float("nan")],
+    )
+    assert report.coverage["loss"] == "UNKNOWN"
+    assert report.coverage["loss_weights"] == "FAIL"
+
+
+@pytest.mark.sb3
+def test_permuted_composite_ids_with_channel_axes_and_framework_scalar_tolerances():
+    import numpy as np
+    import torch
+
+    frames = torch.arange(24, dtype=torch.float32).reshape(3, 2, 4)
+    stored = frames.flip(0).numpy()
+    stored[1, 0, 3] += 0.0001
+    ids = [(0, 0, 1, t) for t in range(3)]
+    report = rollout.check_observations(frames, stored, actor_ids=ids, stored_ids=ids[::-1])
+    assert report.status == "FAIL" and "field=obs[0][3]" in str(report)
+    for tolerance in (np.float32(1e-3), torch.tensor(1e-3)):
+        close = rollout.check_observations(
+            frames, stored, actor_ids=ids, stored_ids=ids[::-1], atol=tolerance
+        )
+        assert close.ok
+        loss = rollout.check_loss(
+            "actor",
+            expected_ids=ids,
+            consumed_ids=ids[::-1],
+            expected_denominator=3,
+            denominator=3.0001,
+            atol=tolerance,
+        )
+        assert loss.ok
+
+
+def test_ragged_time_slice_cannot_hide_definite_errors_in_another_slice():
+    report = rollout.check_padding(
+        [[0, 1], [1]], lengths=[1, 2], expected_ids=[1, 2, 3], padded_ids=[[2, 1], [3]]
+    )
+    assert report.coverage["padding"] == report.coverage["padded_ids"] == "FAIL"
+    assert report.observed is None
+
+
+def test_nonfinite_loss_inputs_are_failures_even_before_pairing():
+    report = rollout.check_loss(
+        "value",
+        expected_ids=[4, 5],
+        consumed_ids=None,
+        consumed_weights=[0, float("inf")],
+        denominator=float("nan"),
+    )
+    assert report.coverage["loss"] == "UNKNOWN"
+    assert report.coverage["loss_weights"] == report.coverage["denominator"] == "FAIL"
+
+
+def test_missing_observation_feature_does_not_hide_nan_in_its_partner():
+    report = rollout.check_observations([[None]], [[float("nan")]], actor_ids=[2], stored_ids=[2])
+    assert report.status == "FAIL"
+
+
+def test_check_named_observation_and_loss_boundaries_before_assuming_matches():
+    mixed = rollout.check_observations({"policy": [1]}, [1], actor_ids=[1], stored_ids=[1])
+    assert mixed.status == "UNKNOWN"
+    assert rollout.check_loss("", expected_ids=[2], consumed_ids=[2]).status == "UNKNOWN"
