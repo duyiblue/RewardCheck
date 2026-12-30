@@ -58,6 +58,10 @@ ignore_missing_imports = true
 sb3 = ["stable-baselines3>=2.0.0"]
 trl = ["trl>=1.6.0"]
 
+[tool.hatch.build]
+# Ignored training environments can contain symlinks back to src.
+skip-excluded-dirs = true
+
 [tool.hatch.build.targets.sdist]
 include = ["/src/rewardcheck/**/*.py", "/src/rewardcheck/parity/qwen.json", "/pyproject.toml"]
 
