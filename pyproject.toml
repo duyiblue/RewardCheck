@@ -48,7 +48,7 @@ strict = true
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["accelerate.*", "numpy.*", "torch.*", "stable_baselines3.*", "tokenizers.*", "transformers.*", "datasets.*", "trl.*"]
+module = ["accelerate.*", "numpy.*", "rsl_rl.*", "tensordict.*", "torch.*", "stable_baselines3.*", "tokenizers.*", "transformers.*", "datasets.*", "trl.*"]
 ignore_missing_imports = true
 
 [project.optional-dependencies]
@@ -57,6 +57,7 @@ ignore_missing_imports = true
 # it ran on a release outside the tested set.
 sb3 = ["stable-baselines3>=2.0.0"]
 trl = ["trl>=1.6.0"]
+rsl = ["rsl-rl-lib==6.1.0"]
 
 [tool.hatch.build]
 # Ignored training environments can contain symlinks back to src.

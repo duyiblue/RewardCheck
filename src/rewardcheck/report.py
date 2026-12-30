@@ -1,6 +1,7 @@
 """Immutable, framework-free findings with fail-closed pytest semantics."""
 
 import os
+from collections.abc import Collection
 from dataclasses import dataclass
 
 _ORDER = ("ERROR", "FAIL", "UNKNOWN", "PASS")
@@ -10,6 +11,17 @@ SHOWN = 20  # a broken batch can violate every coordinate, keep the pytest outpu
 def debugging() -> bool:
     """Reports never echo private exceptions. Set REWARDCHECK_DEBUG=1 to let them propagate."""
     return os.environ.get("REWARDCHECK_DEBUG", "") not in ("", "0")
+
+
+def _requirements(require: Collection[str], available: Collection[str]) -> tuple[str, ...]:
+    if isinstance(require, (str, bytes)) or not isinstance(require, Collection):
+        raise TypeError("require must be a collection of coverage names, e.g. ('sum',)")
+    names = tuple(require)
+    for name in names:
+        if not isinstance(name, str) or name not in available:
+            choices = ", ".join(available) or "none"
+            raise ValueError(f"unknown coverage {name!r} (available: {choices})")
+    return names
 
 
 @dataclass(frozen=True)
@@ -41,13 +53,34 @@ class Report:
         ranks = [_ORDER.index(f.status) if f.status in _ORDER else 0 for f in self.findings]
         return _ORDER[min(ranks)] if ranks else "UNKNOWN"
 
-    def _check_status(self, name: str) -> str:
-        group = tuple(f for f in self.findings if f.check == name)
+    def _check_status(self, *names: str) -> str:
+        group = tuple(f for f in self.findings if f.check in names)
         return Report(group).status if group else "NOT_CHECKED"
 
     @property
     def ok(self) -> bool:
         return self.status == "PASS"
+
+    def assert_ok(self, *, require: Collection[str] = ()) -> None:
+        """Require PASS overall and on every named part of this result's coverage.
+
+        An unsupported name is a configuration error. A supported but unmeasured
+        check fails the assertion. This also runs under python -O.
+        """
+        coverage = getattr(self, "coverage", {})
+        missing = []
+        for name in _requirements(require, coverage):
+            if coverage[name] != "PASS":
+                missing.append(f"{name}={coverage[name]}")
+        if self.ok and not missing:
+            return
+        message = str(self)
+        if missing:
+            message = f"Required coverage did not pass ({', '.join(missing)})\n{message}"
+        probe = getattr(self, "next_probe", "")
+        if probe and probe not in message:
+            message += f"\n  next: {probe}"
+        raise AssertionError(message)
 
     def __str__(self) -> str:
         shown = [f for f in self.findings if f.status != "PASS"] or list(self.findings)

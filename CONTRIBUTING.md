@@ -30,8 +30,8 @@ Use the same environment to run the full base checks.
 .venv/bin/python scripts/verify.py base
 ```
 
-This runs Ruff, strict mypy and the base tests. It counts all Python source lines, with a budget of 3,550 for the core package and CLI
-(including reward terms, rollout checks and GAE sensitivity) and 4,150 for
+This runs Ruff, strict mypy and the base tests. It counts all Python source lines, with a budget of 4,250 for the core package and CLI
+(including the first-rollout adapters) and 4,150 for
 `src/rewardcheck/parity`. Use only the standard library for numerical checks and report
 types. Keep optional framework imports in the adapters.
 
@@ -46,9 +46,12 @@ the data and what you can compute independently at that point.
 3. Show when the evidence is insufficient. For example, a fully masked group batch should
    return `UNKNOWN`.
 
-If you move an adapter's observation point, check that the optimizer cannot step, model
-parameters stay unchanged and cleanup runs on both success and failure. See the
-[SB3](tests/test_sb3_safety.py) and [TRL](tests/test_trl_safety.py) tests.
+For isolated preflights, check that the optimizer cannot step, model parameters stay
+unchanged and cleanup runs on both success and failure. See the [SB3](tests/test_sb3_safety.py)
+and [TRL](tests/test_trl_safety.py) tests. For live checks, compare a healthy job with
+the same seed and no checker. Inject a failure and verify strict mode stops before
+the first optimizer step. See [FirstRollout](tests/test_sb3_live.py) and
+[CheckedPPO](tests/compat/test_rsl_rl.py).
 
 ## Run a trainer in isolation
 
@@ -70,8 +73,10 @@ uv pip install --python "$py" --no-deps -e .
 "$py" scripts/verify.py "$lane"
 ```
 
-The trainer checks run the selected tests and the matching [example](examples). All three
-CI jobs reject skipped tests. For a shorter run, use `"$py" -m pytest -q -m "$lane"` in
+SB3 and TRL run the selected tests and the matching [example](examples). On Linux,
+`lane=rsl` runs the RSL-RL 6.1.0 suite with its own lock. On macOS, use
+`python scripts/compat.py rsl_rl`. All four CI jobs reject skipped tests.
+For a shorter SB3 or TRL run, use `"$py" -m pytest -q -m "$lane"` in
 the same shell. Plain `pytest` selects only the base tests.
 
 ## Check against upstream code

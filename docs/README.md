@@ -2,7 +2,9 @@
 
 [Array quickstart](../README.md#quickstart) · [Framework mappings](frameworks.md) · [Robot rollouts](robotics.md) · [Engine and trainer parity](parity.md) · [How it works](how-it-works.md) · [Validation](validation/README.md) · [CPU timings](benchmarks/README.md)
 
-Start with the trainer you use. Each example introduces a bug, checks where it appears and verifies the fix on two inputs. **A passing pytest run prints a deliberate FAIL.** Remove `-s` to hide the reports.
+To check your own project, [connect to a running trainer](integration.md) or [copy a pytest template](../examples/integration/README.md).
+
+The demos below introduce a bug, check where it appears and verify the fix on two inputs. **A passing demo prints a deliberate FAIL.** Remove `-s` to hide the reports.
 
 Run the commands from the repository root with [uv](https://docs.astral.sh/uv/). Installing dependencies needs network access. Both examples run offline on CPU after installation. For the exact versions used in CI, follow the [locked setup](../CONTRIBUTING.md#run-a-trainer-in-isolation).
 
@@ -35,12 +37,13 @@ from rewardcheck.sb3 import check_gae
 
 def test_bonus_order():
     report = check_gae(make_model, callbacks=[Bonus()])
-    assert report.ok, report
+    report.assert_ok()
 ```
 
 Pass a factory that creates a disposable model and environment on every call. It can load a trained checkpoint. Create fresh callbacks too. RewardCheck observes raw advantages after your callbacks finish one rollout, then closes the environment. The early stop can skip training-end hooks.
 
-The adapter covers on-policy algorithms using the standard rollout buffer, including PPO, A2C, RecurrentPPO, TRPO and MaskablePPO. Buffers that override the advantage calculation and off-policy algorithms return `UNKNOWN`.
+`check_gae` covers on-policy algorithms using the standard rollout buffer, including PPO, A2C, RecurrentPPO, TRPO and MaskablePPO. Buffers that override the advantage calculation and off-policy algorithms return `UNKNOWN`.
+For standard PPO or A2C, [`check_rollout`](integration.md#stable-baselines3) also checks returns, actions and log probabilities with the same validator as the live callback.
 
 ## TRL
 
@@ -74,7 +77,7 @@ def test_correct_answer_wins():
         scale_rewards="group",
         prefer=(prompt, 0, 2),
     )
-    assert report.ok, report
+    report.assert_ok()
 ```
 
 Change `==` to `!=` to see the preference fail. RewardCheck feeds your fixed answers through a tiny CPU trainer with a local byte tokenizer. It checks what reaches the first `compute_loss` call. This exercises your grader under controlled conditions. It leaves generation and the configuration of your production trainer untested.
@@ -105,7 +108,7 @@ Look for the last line. The next step is to check the weights on both sides. Her
 
 ## Read a report
 
-Use `assert report.ok, report` in pytest. All coordinates start at zero. A printed report shows up to 20 findings. Iterate over `report.findings` for the complete set. Inspect `report.boundary` for the observation point and trainer version. Check `report.note` for [estimator hints](frameworks.md#reading-the-result).
+Use `report.assert_ok()` in pytest. [Require specific coverage](integration.md#test-the-project-in-ci) for checks such as sampling or payments. All coordinates start at zero. A printed report shows up to 20 findings. Iterate over `report.findings` for the complete set. Inspect `report.boundary` for the observation point and trainer version. Check `report.note` for [estimator hints](frameworks.md#reading-the-result).
 
 | Status | What to do |
 |---|---|

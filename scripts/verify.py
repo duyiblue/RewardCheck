@@ -13,8 +13,8 @@ def run(*args):
 
 
 def main(lane):
-    if lane not in ("base", "sb3", "trl"):
-        raise SystemExit("expected base, sb3 or trl")
+    if lane not in ("base", "sb3", "trl", "rsl"):
+        raise SystemExit("expected base, sb3, trl or rsl")
     os.environ.update(
         HF_HUB_OFFLINE="1",
         HF_DATASETS_OFFLINE="1",
@@ -22,6 +22,7 @@ def main(lane):
         TOKENIZERS_PARALLELISM="false",
         TRL_EXPERIMENTAL_SILENCE="1",
         OMP_NUM_THREADS="1",
+        GIT_PYTHON_REFRESH="quiet",
     )
     if lane == "base":
         run("ruff", "format", "--check", ".")
@@ -29,7 +30,7 @@ def main(lane):
         run("mypy")
         root = Path("src/rewardcheck")
         # Keep the trainer checks and the optional parity subsystem on separate budgets.
-        for name, limit in (("core and CLI", 3550), ("parity", 4150)):
+        for name, limit in (("core and CLI", 4250), ("parity", 4150)):
             files = [
                 p
                 for p in root.rglob("*.py")
@@ -42,11 +43,13 @@ def main(lane):
     with TemporaryDirectory() as tmp:
         xml = Path(tmp) / "results.xml"
         selection = [] if lane == "base" else ["-m", lane]
+        if lane == "rsl":
+            selection = ["-m", "compat", "tests/compat/test_rsl_rl.py"]
         run("pytest", "-q", *selection, f"--junitxml={xml}")
         cases = ElementTree.parse(xml).findall(".//testcase")
         if not cases or any(case.find("skipped") is not None for case in cases):
             raise SystemExit("All selected cases must actually run")
-    if lane != "base":
+    if lane in ("sb3", "trl"):
         name = "pendulum" if lane == "sb3" else "grpo"
         run("pytest", "-q", "-o", "addopts=", f"examples/test_{name}.py")
 

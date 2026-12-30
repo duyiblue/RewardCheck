@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [base, sb3, trl]
+        lane: [base, sb3, trl, rsl]
     steps:
       - uses: actions/checkout@v4
         with:

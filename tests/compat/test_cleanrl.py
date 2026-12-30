@@ -17,14 +17,7 @@ pytestmark = pytest.mark.compat
 
 ANCHOR = "returns = advantages + values"
 STARTS = "episode_starts=dones, last_dones=next_done"
-WIRING = """\
-from rewardcheck.gae import check_arrays
-report = check_arrays(rewards=rewards, values=values, advantages=advantages, {layout},
-                      last_values=next_value, gamma=args.gamma, gae_lambda=args.gae_lambda)
-print("REWARDCHECK", report.status, [f.position for f in report.findings if f.status == "FAIL"])
-print("NOTE", report.note)
-raise SystemExit(0)
-"""
+TEMPLATE = Path(__file__).parents[2] / "examples/integration/cleanrl_ppo.py.txt"
 CASES = [
     ("ppo.py", "CartPole-v1", 4, 32),
     ("ppo.py", "Acrobot-v1", 8, 128),
@@ -42,7 +35,9 @@ def run(tmp_path, script, env_id, envs, steps, layout=STARTS, late=False):
         if line.strip() == ANCHOR:
             hits += 1
             pad = line[: len(line) - len(line.lstrip())]
-            block = WIRING.format(layout=layout)
+            block = TEMPLATE.read_text()
+            assert STARTS in block
+            block = block.replace(STARTS, layout)
             if late:  # a bonus applied after GAE was computed
                 block = "rewards[6, 0] += 1\n" + block
             lines += [pad + text + "\n" for text in block.splitlines()]
@@ -50,7 +45,8 @@ def run(tmp_path, script, env_id, envs, steps, layout=STARTS, late=False):
     patched = tmp_path / script
     patched.write_text("".join(lines))
     args = ["--env-id", env_id, "--no-cuda", "--num-envs", str(envs), "--num-steps", str(steps)]
-    args += ["--total-timesteps", str(envs * steps)]
+    # A good first check must allow training to continue through another update.
+    args += ["--total-timesteps", str(2 * envs * steps)]
     env = {**os.environ, "PYTHONPATH": str(Path(rewardcheck.__file__).parents[1])}
     done = subprocess.run(
         [sys.executable, str(patched), *args],
@@ -61,18 +57,21 @@ def run(tmp_path, script, env_id, envs, steps, layout=STARTS, late=False):
         text=True,
         timeout=300,
     )
-    found = [line for line in done.stdout.splitlines() if line.startswith(("REWARDCHECK", "NOTE"))]
-    assert len(found) == 2, done.stderr[-2000:]
-    return found[0].removeprefix("REWARDCHECK "), found[1].removeprefix("NOTE ")
+    if late or layout != STARTS:
+        assert done.returncode != 0 and "AssertionError: FAIL" in done.stderr, done.stderr[-2000:]
+        return done.stderr
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.count("RewardCheck PASS [") == 1, done.stdout[-2000:]
+    return done.stdout
 
 
 @pytest.mark.parametrize("script,env_id,envs,steps", CASES)
 def test_published_script_passes_and_a_late_bonus_is_located(tmp_path, script, env_id, envs, steps):
-    assert run(tmp_path, script, env_id, envs, steps)[0] == "PASS []"
+    run(tmp_path, script, env_id, envs, steps)
     late = run(tmp_path, script, env_id, envs, steps, late=True)
-    assert late[0] == "FAIL ['env=0 t=6']"
+    assert late.count("FAIL gae_local") == 1 and "FAIL gae_local env=0 t=6 " in late
 
 
 def test_passing_cleanrl_dones_as_dones_is_caught_and_explained(tmp_path):
-    status, note = run(tmp_path, "ppo.py", "CartPole-v1", 4, 32, layout="dones=dones")
-    assert status.startswith("FAIL") and "pass episode_starts" in note
+    error = run(tmp_path, "ppo.py", "CartPole-v1", 4, 32, layout="dones=dones")
+    assert "pass episode_starts" in error
