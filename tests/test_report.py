@@ -19,3 +19,11 @@ def test_optional_checks_are_not_counted():
     assert [f.check for f in report.findings] == ["identity", "advantage"]
     assert "compute_loss entry" in str(report)
     assert "untested" in report.boundary
+
+
+def test_truncated_batch_shows_the_decisive_violation_without_reordering_evidence():
+    partial = (Finding("UNKNOWN", "mask"),) * 40
+    late = Finding("FAIL", "reward_sum", "env=42 t=17")
+    report = Report((*partial, late))
+    assert "FAIL reward_sum env=42 t=17" in str(report)
+    assert report.findings[-1] is late and "21 more" in str(report)

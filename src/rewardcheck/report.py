@@ -47,7 +47,11 @@ class Report:
 
     def __str__(self) -> str:
         shown = [f for f in self.findings if f.status != "PASS"] or list(self.findings)
-        lines = [f"{self.status} [{self.boundary}]", *(f"  {f}" for f in shown[:SHOWN])]
+        status = self.status
+        if len(shown) > SHOWN:
+            # Keep the decisive error visible even after thousands of missing labels.
+            shown.sort(key=lambda f: f.status != status)
+        lines = [f"{status} [{self.boundary}]", *(f"  {f}" for f in shown[:SHOWN])]
         if len(shown) > SHOWN:
             lines.append(f"  ... {len(shown) - SHOWN} more")
         if self.note:

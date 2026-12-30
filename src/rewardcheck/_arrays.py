@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 Grid = list[list[Any]]
 
@@ -41,25 +41,113 @@ def _plain(x: Any) -> Any:
     return [_plain(item) for item in x] if isinstance(x, (list, tuple)) else x
 
 
-def _shared(a: Any, b: Any) -> bool:
-    """Catch obvious aliases, including tensor.detach() and same-origin array views.
+class _View(NamedTuple):
+    start: int
+    end: int
+    width: int
+    axes: list[tuple[int, int]]
 
-    Different starting addresses do not establish that two captures are independent.
-    """
-    if a is b:
-        return isinstance(a, list) or hasattr(a, "tolist")
+    def blocks(self) -> list[int] | range:
+        """Sorted starts of the contiguous byte runs of a strided view."""
+        if len(self.axes) == 1:
+            return range(self.start, self.end, self.axes[0][0])
+        starts = [self.start]
+        for stride, n in self.axes:
+            starts = [x + stride * i for i in range(n) for x in starts]
+        return sorted(starts)
 
-    def address(x: Any) -> Any:
-        pointer = getattr(x, "data_ptr", None)
-        if callable(pointer):
-            return pointer()
+
+def _view(x: Any) -> _View | None:
+    """Read host or device layout metadata without touching individual tensor values."""
+    shape = getattr(x, "shape", ())
+    if 0 in shape:
+        return None
+    if callable(getattr(x, "data_ptr", None)) and callable(getattr(x, "stride", None)):
+        width = x.element_size()
+        start, strides = x.data_ptr(), [s * width for s in x.stride()]
+    else:
+        if not shape and not hasattr(x, "__setitem__"):
+            return None  # NumPy scalar copies have temporary array-interface addresses
         data = getattr(x, "__array_interface__", {}).get("data")
-        return data[0] if isinstance(data, tuple) and data else None
+        if not isinstance(data, tuple) or not data or not data[0]:
+            return None
+        start, width, strides = data[0], x.itemsize, x.strides
+    axes = []
+    # Use positive strides from the lowest address, coalescing contiguous inner axes.
+    for step, n in sorted((abs(s), n) for s, n in zip(strides, shape, strict=True) if n > 1 and s):
+        if step <= width:
+            width += (n - 1) * step
+        else:
+            axes.append((step, n))
+    start += sum((n - 1) * min(s, 0) for s, n in zip(strides, shape, strict=True))
+    end = start + width + sum((n - 1) * s for s, n in axes)
+    return _View(start, end, width, axes)
 
-    if str(getattr(a, "device", "cpu")) != str(getattr(b, "device", "cpu")):
+
+def _overlap(x: _View, y: _View) -> bool:
+    """Check two views whose bounding byte ranges already intersect."""
+    if x.start == y.start or not (x.axes or y.axes):
+        return True
+    # Interleaved columns often share an allocation but have disjoint byte offsets.
+    period = math.gcd(*(step for step, _ in x.axes + y.axes))
+    offset = (y.start - x.start) % period
+    if offset >= x.width and period - offset >= y.width:
         return False
-    start = address(a)
-    return bool(start) and start == address(b)
+    right = iter(y.blocks())
+    pos = next(right)
+    for start in x.blocks():
+        while pos + y.width <= start:
+            pos = next(right, x.end)
+        if pos < start + x.width:
+            return True
+    return False
+
+
+def _storage(value: Any) -> tuple[set[int], list[tuple[str, _View]]]:
+    """Also handle histories saved as lists of views into a rolling buffer."""
+    mutable: set[int] = set()
+    views: list[tuple[str, _View]] = []
+
+    def visit(x: Any) -> None:
+        if isinstance(x, (int, float)) or x is None:
+            return
+        if getattr(x, "is_nested", False):
+            x = x.unbind()
+        if isinstance(x, (tuple, list)):
+            if isinstance(x, list):
+                mutable.add(id(x))
+            for row in x:
+                visit(row)
+        elif hasattr(x, "tolist"):
+            if view := _view(x):
+                views.append((str(getattr(x, "device", "cpu")), view))
+            elif not hasattr(x, "dtype"):
+                mutable.add(id(x))
+
+    visit(value)
+    return mutable, sorted(views)
+
+
+def _shared(a: Any, b: Any) -> bool:
+    """Check mutable identities and byte ranges without importing an array library."""
+    if a is b and (isinstance(a, list) or hasattr(a, "tolist")):
+        return bool(getattr(a, "is_nested", False)) or 0 not in getattr(a, "shape", ())
+    left, xs = _storage(a)
+    right, ys = _storage(b)
+    if left & right:
+        return True
+    first = 0
+    for device, x in xs:
+        # Skip disjoint earlier rows permanently, even when the two histories are shuffled.
+        while first < len(ys) and (ys[first][0], ys[first][1].end) <= (device, x.start):
+            first += 1
+        for i in range(first, len(ys)):
+            other, y = ys[i]
+            if other != device or y.start >= x.end:
+                break
+            if y.end > x.start and _overlap(x, y):
+                return True
+    return False
 
 
 def _coarse(name: str, x: Any) -> str:

@@ -279,3 +279,77 @@ def test_numpy_views_are_not_independent_reward_evidence():
     )
     assert result.coverage == {"sum": "UNKNOWN", "payments": "UNKNOWN"}
     assert terms.check_arrays(terms={"x": amount}, rewards=amount.copy()).ok
+
+
+def test_one_missing_contribution_cannot_hide_a_missed_payment_in_another_environment():
+    report = terms.check_arrays(
+        terms={"goal": [[0, None]], "alive": [[1, 1]]},
+        rewards=[[1, 1]],
+        payments={"goal": terms.Payment([[1, 0]])},
+    )
+    assert report.coverage == {"sum": "UNKNOWN", "payments": "FAIL"}
+    assert any(f.position == "env=0 t=0" and f.status == "FAIL" for f in report.findings)
+    assert "goal" not in report.metrics  # no invented denominator
+
+
+def test_a_malformed_first_column_preserves_independent_event_evidence():
+    r = terms.check_arrays(
+        terms={"torque": None, "goal": [0, 1]},
+        rewards=[0, 1],
+        payments={"goal": terms.Payment([1, 1])},
+    )
+    assert r.coverage == {"sum": "UNKNOWN", "payments": "FAIL"}
+    assert r.metrics["goal"].paid == 1
+
+
+def test_invalid_masks_do_not_conceal_known_valid_contradictions():
+    result = terms.check_arrays(
+        terms={"x": [1, 2, 3]},
+        rewards=[8, 2, 3],
+        mask=[1, 2, 0],
+        payments={"x": terms.Payment([0, 1, 1])},
+    )
+    assert result.coverage == {"sum": "FAIL", "payments": "FAIL"}
+    assert {f.position for f in result.findings if f.status == "FAIL"} == {"env=0 t=0"}
+    assert result.totals == ((1,), (None,), (None,))
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"complete": False},
+        {"additive": False},
+        {"precision": "float16"},
+        {"expected_terms": ["x", "y"]},
+    ],
+)
+def test_unsupported_addition_does_not_make_a_nonfinite_observed_reward_acceptable(edit):
+    result = terms.check_arrays(terms={"x": [1, 1]}, rewards=[1, float("inf")], **edit)
+    assert result.coverage["sum"] == "FAIL" and "env=0 t=1" in str(result)
+
+
+@pytest.mark.sb3
+def test_real_half_precision_nan_and_scalar_configuration():
+    import numpy as np
+    import torch
+
+    bad = terms.check_arrays(
+        terms={"x": [1, 2]}, rewards=torch.tensor([1, float("nan")], dtype=torch.float16)
+    )
+    assert bad.status == "FAIL" and "env=0 t=1" in str(bad)
+    assert terms.check_arrays(terms={"x": [1, 2]}, rewards=[1, 2], resolution=np.float32(0.01)).ok
+    assert terms.check_arrays(
+        terms={"x": [1, 2]}, rewards=[1, 2], resolution=torch.tensor(0.001)
+    ).ok
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_partial_columns_use_the_recorded_reward_layout_regardless_of_key_order(bad_first):
+    partial = {"bad": [0], "goal": [[0, 1]]}
+    report = terms.check_arrays(
+        terms=partial if bad_first else dict(reversed(list(partial.items()))),
+        rewards=[[float("nan"), 1]],
+        payments={"goal": terms.Payment([[1, 1]])},
+    )
+    assert report.coverage == {"sum": "FAIL", "payments": "FAIL"}
+    assert not report.totals

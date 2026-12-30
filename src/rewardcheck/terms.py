@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -151,16 +152,22 @@ class _Batch:
     """Convert each grid once. Missing cells must never become zero contributions."""
 
     def __init__(
-        self, parts: Mapping[str, Any], mask: Any, time_major: bool, precision: str | None = None
+        self,
+        parts: Mapping[str, Any],
+        mask: Any,
+        time_major: bool,
+        precision: str | None = None,
+        rewards: Any = None,
     ):
         self.problems: list[Finding] = []
         self.time_major = time_major
         self.spots: list[Spot] = []
         self.parts: dict[str, Grid] = {}
         self.steps = self.envs = 0
-        self.single = precision == "float32"
-        self.coarse = False
+        self.single = isinstance(precision, str) and precision == "float32"
+        self.coarse = self.mask_incomplete = False
         self.sources = parts
+        self.actual = _plain(rewards)
         if (
             not isinstance(parts, Mapping)
             or not parts
@@ -169,18 +176,27 @@ class _Batch:
             self.problems.append(_unknown("supply at least one named contribution"))
             return
         raw = {name: _plain(x) for name, x in parts.items()}
-        dims = _dims(next(iter(raw.values())), time_major)
-        if dims is None or not isinstance(time_major, bool):
+        if not isinstance(time_major, bool):
+            self.problems.append(_unknown("time_major must be boolean"))
+            return
+        shapes = Counter(d for x in raw.values() if (d := _dims(x, time_major)))
+        if not shapes:
             self.problems.append(_unknown("use nonempty scalar grids and a boolean time_major"))
             return
+        marks = _plain(mask)
+        # A short or malformed first term must not choose the layout for the rest.
+        dims = max(shapes, key=lambda d: (shapes[d], d))
+        if len(shapes) > 1:
+            for candidate in (self.actual, marks):
+                if (shape := _dims(candidate, time_major)) and shape in shapes:
+                    dims = shape
+                    break
         self.steps, self.envs = dims
         self.spots = [(t, e) for t in range(self.steps) for e in range(self.envs)]
         if mask is not None:
-            keep = self.read("mask", _plain(mask), flag=True)
-            if not keep or self.problems:
-                self.spots = []
-                return
-            self.spots = [(t, e) for t, e in self.spots if keep[t][e]]
+            keep = self.read("mask", marks, flag=True)
+            self.mask_incomplete = bool(self.problems)
+            self.spots = [(t, e) for t, e in self.spots if keep and keep[t][e]]
         if not self.spots:
             self.problems.append(_unknown("no valid step to check"))
             return
@@ -238,21 +254,27 @@ class _Batch:
 
     def payment(self, name: str, rule: Payment, eps: float) -> tuple[int | None, int | None]:
         check = "reward_payment"
-        if not isinstance(rule, Payment) or rule.direction not in ("positive", "negative"):
+        if (
+            not isinstance(rule, Payment)
+            or not isinstance(rule.direction, str)
+            or rule.direction not in ("positive", "negative")
+        ):
             self.problems.append(_unknown(f"{name} needs a positive or negative Payment", check))
             return None, None
-        if _shared(rule.eligible, self.sources[name]):
+        shared = _shared(rule.eligible, self.sources[name])
+        if shared:
             self.problems.append(_unknown(f"{name} needs an independent event capture", check))
-            return None, None
         before = len(self.problems)
         event = self.read(f"{name} eligibility", _plain(rule.eligible), flag=True, check=check)
         if event is None:
             self.problems.append(_unknown(f"{name} needs independent event flags", check))
             return None, None
         paid = eligible = 0
+        incomplete = self.mask_incomplete
         sign = 1 if rule.direction == "positive" else -1
         for t, e in self.spots:
-            if event[t][e] is None:
+            if event[t][e] is None or self.parts[name][t][e] is None:
+                incomplete = True
                 continue
             due, amount = bool(event[t][e]), self.parts[name][t][e]
             eligible += due
@@ -263,7 +285,10 @@ class _Batch:
                 self.problems.append(
                     Finding("FAIL", check, _where((t, e)), observed=amount, reason=f"{name}: {why}")
                 )
-        if any(event[t][e] is None for t, e in self.spots):
+        if incomplete:
+            self.problems.append(_unknown(f"incomplete payment evidence for {name}", check))
+            return None, None
+        if shared:
             return None, None
         if not eligible:
             self.problems.append(_unknown(f"{name} had no payment opportunities", check))
@@ -284,8 +309,19 @@ class _Batch:
             rules = {}
         if isinstance(epsilon, Mapping) and epsilon.keys() - self.parts.keys():
             self.problems.append(_unknown("epsilon names an unrecorded term"))
-        values = {name: [g[t][e] for t, e in self.spots] for name, g in self.parts.items()}
-        values = {name: v for name, v in values.items() if None not in v}
+        thresholds, payments_seen, values = {}, {}, {}
+        for name, grid in self.parts.items():
+            eps = _plain(epsilon.get(name, 0.0) if isinstance(epsilon, Mapping) else epsilon)
+            if _cell_problem(eps, False)[0] or eps < 0:
+                self.problems.append(_unknown(f"{name} needs a finite, nonnegative epsilon"))
+                continue
+            thresholds[name] = eps
+            if name in rules:
+                payments_seen[name] = self.payment(name, rules[name], eps)
+            # An invalid cell can suppress a statistic, but never a witnessed missed payment.
+            column = [grid[t][e] for t, e in self.spots]
+            if None not in column:
+                values[name] = column
         # Scale before squaring and summing so large, finite inputs still have usable statistics.
         scale = max((abs(x) for v in values.values() for x in v), default=0) or 1.0
         mass = [
@@ -293,10 +329,7 @@ class _Batch:
         ]
         total = math.fsum(mass)
         for name, v in values.items():
-            eps = _plain(epsilon.get(name, 0.0) if isinstance(epsilon, Mapping) else epsilon)
-            if _cell_problem(eps, False)[0] or eps < 0:
-                self.problems.append(_unknown(f"{name} needs a finite, nonnegative epsilon"))
-                continue
+            eps = thresholds[name]
             active = [abs(x) for x in v if abs(x) > eps]
             peak = max(range(len(v)), key=lambda i: abs(v[i]))
             local = abs(v[peak]) or 1.0
@@ -307,7 +340,7 @@ class _Batch:
                 any(abs(self.parts[name][t][e]) > eps for t, e in episode)
                 for episode in episodes or ()
             )
-            paid, eligible = self.payment(name, rules[name], eps) if name in rules else (None, None)
+            paid, eligible = payments_seen.get(name, (None, None))
             rows[name] = Stats(
                 mean=mean * local,
                 mean_abs=math.fsum(map(abs, unit)) / len(v) * local,
@@ -328,16 +361,26 @@ class _Batch:
                 paid=paid,
                 eligible=eligible,
             )
-        for name in rules.keys() - rows.keys():
+        for name in rules.keys() - payments_seen.keys():
             self.problems.append(_unknown(f"no usable term for {name}", "reward_payment"))
         return Table(MappingProxyType(rows), tuple(f for f in self.problems if f.status != "PASS"))
 
     def reconcile(
-        self, rewards: Any, precision: str, resolution: float
+        self, rewards: Any, precision: str, resolution: float, unavailable: str
     ) -> tuple[list[Finding], Values, Values]:
         check = "reward_sum"
+        # Always validate the observed column, even when we cannot predict its value.
+        actual = (
+            self.read("rewards", self.actual, check=check)
+            if rewards is not None and self.spots
+            else None
+        )
+        if unavailable:
+            return [_unknown(unavailable, check)], (), ()
+        resolution = _plain(resolution)
         if (
-            precision not in ("float32", "float64")
+            not isinstance(precision, str)
+            or precision not in ("float32", "float64")
             or _cell_problem(resolution, False)[0]
             or resolution <= 0
         ):
@@ -346,7 +389,6 @@ class _Batch:
             return [_unknown("record the independent reward total", check)], (), ()
         if why := _coarse("rewards", rewards):
             return [_unknown(why, check)], (), ()
-        actual = self.read("rewards", _plain(rewards), check=check)
         if not actual:
             return [_unknown("total rewards have the wrong shape", check)], (), ()
         unit = 2.0 ** (-24 if precision == "float32" else -53)
@@ -383,6 +425,8 @@ class _Batch:
             elif tol > resolution:
                 why = f"roundoff up to {tol:.3g} exceeds resolution {resolution:g}"
                 found.append(Finding("UNKNOWN", check, where, expected, seen, why))
+        if self.mask_incomplete:
+            found.append(_unknown("some steps have no valid mask", check))
         if not found:
             found.append(Finding("PASS", check, reason=f"{len(self.spots)} additive rewards match"))
         return found, tuple(map(tuple, sums)), tuple(map(tuple, errors))
@@ -427,7 +471,7 @@ def check_arrays(
     Resolution caps tolerated summation error in reward units. Optional payment flags say
     exactly which valid steps owe a nonzero reward of the requested sign.
     """
-    batch = _Batch(terms, mask, time_major, precision)
+    batch = _Batch(terms, mask, time_major, precision, rewards)
     table = batch.table(epsilon, episode_starts, dones, payments)
     boundary = f"{source}, additive rewards, {len(batch.spots)} valid steps, {precision}"
     why = ""
@@ -435,8 +479,6 @@ def check_arrays(
         why = "need the complete set of additive contributions"
     elif additive is not True:
         why = "capture a subtotal before clipping or normalization"
-    elif any(_shared(rewards, x) for x in terms.values()):
-        why = "record total rewards independently of the contributions"
     elif expected_terms is not None and (
         not isinstance(expected_terms, Collection)
         or isinstance(expected_terms, str)
@@ -447,9 +489,12 @@ def check_arrays(
         why = "recorded terms differ from expected_terms"
     elif batch.coarse:
         why = "capture full precision contributions before comparing"
-    if why:
-        return Result((*batch.problems, _unknown(why, "reward_sum")), boundary, metrics=table)
-    findings, totals, tolerance = batch.reconcile(rewards, precision, resolution)
+    findings, totals, tolerance = batch.reconcile(rewards, precision, resolution, why)
+    if not why and any(_shared(rewards, x) for x in terms.values()):
+        findings = [f for f in findings if f.status != "PASS"]
+        findings.append(
+            _unknown("record total rewards independently of the contributions", "reward_sum")
+        )
     return Result(
         (*batch.problems, *findings), boundary, metrics=table, totals=totals, tolerance=tolerance
     )
