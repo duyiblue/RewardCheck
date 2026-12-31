@@ -50,36 +50,43 @@ def _id(x: Any) -> bool:
     return type(x) is int and x >= 0
 
 
+_MISSING = {"", "unknown", "default", "unspecified", "none", "n/a", "?"}
+
+
 def _tag(x: Any) -> bool:
-    return isinstance(x, str) and x.strip().lower() not in {
-        "",
-        "unknown",
-        "default",
-        "unspecified",
-        "none",
-        "n/a",
-        "?",
-    }
+    return isinstance(x, str) and x.strip().lower() not in _MISSING
+
+
+def _binding(p: Probe) -> dict[str, Any]:
+    """Keep known fields even when another part of the binding is missing."""
+    if not isinstance(p, Probe):
+        return {}
+    known = {k: v for k in ("template", "config", "version") if _tag(v := getattr(p, k))}
+    for k in ("tokens", "positions", "mask"):
+        row = getattr(p, k)
+        if isinstance(row, tuple) and all(type(x) is bool if k == "mask" else _id(x) for x in row):
+            known[k] = row
+    if p.pair_id is None and p.side is None:
+        known.update(pair_id=None, side=None)
+    if _id(p.pair_id):
+        known["pair_id"] = p.pair_id
+    if p.side in ("chosen", "rejected"):
+        known["side"] = p.side
+    return known
 
 
 def _valid(p: Probe) -> bool:
     return (
-        isinstance(p, Probe)
-        and all(isinstance(x, tuple) for x in (p.tokens, p.positions, p.mask))
+        len(_binding(p)) == len(fields(Probe))
         and len(p.tokens) == len(p.positions) == len(p.mask)
-        and all(map(_id, p.tokens + p.positions))
-        and all(isinstance(x, bool) for x in p.mask)
-        and all(map(_tag, (p.template, p.config, p.version)))
-        and (
-            (p.pair_id is None and p.side is None)
-            or (_id(p.pair_id) and p.side in ("chosen", "rejected"))
-        )
+        and any(p.mask)
     )
 
 
 def _where(key: int, p: Probe) -> str:
-    pair = "" if p.pair_id is None else f" pair={p.pair_id} side={p.side}"
-    return f"probe={key}{pair}"
+    if isinstance(p, Probe) and _id(p.pair_id) and p.side in ("chosen", "rejected"):
+        return f"probe={key} pair={p.pair_id} side={p.side}"
+    return f"probe={key}"
 
 
 def _read(
@@ -90,17 +97,21 @@ def _read(
     def issue(status: str, why: str, position: str = where) -> None:
         issues.append(Finding(status, check, position, reason=f"{role} {why}"))
 
-    if not isinstance(row, Score) or not _valid(row.probe):
+    if not isinstance(row, Score):
         issue("UNKNOWN", "needs a bound score and its capture source")
         return {}
+    expected, actual = _binding(probe), _binding(row.probe)
     changed = [
-        f.name
-        for f in fields(Probe)
-        if (role != "actor" or f.name != "version")
-        and getattr(probe, f.name) != getattr(row.probe, f.name)
+        k
+        for k, v in expected.items()
+        if k in actual and v != actual[k] and not (role == "actor" and k == "version")
     ]
     if changed:
         issue("FAIL", "differs in " + ", ".join(changed))
+    if not _valid(probe) or not _valid(row.probe):
+        issue("UNKNOWN", "needs a complete binding and nonempty mask")
+        return {}
+    if changed:
         return {}
     if not _tag(row.source):
         issue("UNKNOWN", "needs a capture source")
@@ -158,33 +169,21 @@ def _capture(
     check: str,
     role: str,
 ) -> Mapping[int, Score]:
-    if not isinstance(rows, Mapping) or rows.keys() != probes.keys() or not all(map(_id, rows)):
-        issues.append(Finding("UNKNOWN", check, reason=f"{role} needs the same probe IDs"))
-        if not isinstance(rows, Mapping):
-            return {}
-    return rows
+    if isinstance(rows, Mapping) and rows.keys() == probes.keys() and all(map(_id, rows)):
+        return rows
+    issues.append(Finding("UNKNOWN", check, reason=f"{role} needs the same probe IDs"))
+    return rows if isinstance(rows, Mapping) else {}
 
 
 def _ready(probes: Mapping[int, Probe], atol: float) -> bool:
-    return (
-        isinstance(probes, Mapping)
-        and bool(probes)
-        and all(map(_id, probes))
-        and not _cell_problem(atol, flag=False)[0]
-        and atol >= 0
-    )
+    valid_ids = isinstance(probes, Mapping) and bool(probes) and all(map(_id, probes))
+    return valid_ids and not _cell_problem(atol, flag=False)[0] and atol >= 0
 
 
-def _same_source(original: Score, other: Score | None) -> bool:
-    if not isinstance(other, Score):
-        return False
-    if (
-        _tag(original.source)
-        and _tag(other.source)
-        and original.source.strip() == other.source.strip()
-    ):
-        return True
-    return _shared(original.logprobs, other.logprobs)
+def _sources(group: Mapping[int, Score] | None) -> tuple[set[str], list[Any]]:
+    values = group.values() if isinstance(group, Mapping) else ()
+    rows = [r for r in values if isinstance(r, Score)]
+    return {r.source.strip() for r in rows if _tag(r.source)}, [r.logprobs for r in rows]
 
 
 def check_scores(
@@ -211,7 +210,19 @@ def check_scores(
         why = "need fixed probe IDs, a supported policy and a finite nonnegative atol"
         return Result(tuple(Finding("UNKNOWN", c, reason=why) for c in checks), boundary)
     issues: list[Finding] = []
-    versions = {p.version for p in probes.values() if _valid(p)}
+    versions = {p.version for p in probes.values() if isinstance(p, Probe) and _tag(p.version)}
+    tags, values = _sources(expected)
+    read_tags, reads = _sources(observed)
+    write_tags, writes = _sources(cached)
+    try:
+        cache_reuse = bool(tags & write_tags) or _shared(values, writes)
+        read_reuse = cache_reuse or bool(tags & read_tags) or _shared(values, reads)
+        aliased = _shared(writes, reads)
+    except Exception:
+        if debugging():
+            raise
+        why = "could not inspect score storage"
+        return Result(tuple(Finding("ERROR", c, reason=why) for c in checks), boundary)
     for check, (control, rows) in checks.items():
         source = "cache" if check == "cache_read" else "baseline"
         start = len(issues)
@@ -219,25 +230,22 @@ def check_scores(
             issues.append(Finding("FAIL", check, reason="frozen probes specify multiple versions"))
         baseline = _capture(probes, control, issues, check, source)
         captured = _capture(probes, rows, issues, check, check)
+        if (check == "reference" and read_reuse) or (check == "cache" and cache_reuse):
+            issues.append(Finding("UNKNOWN", check, reason="need independent baseline"))
+        if check != "reference" and aliased:
+            issues.append(Finding("UNKNOWN", check, reason="shared mutable score storage"))
         for key, p in probes.items():
-            if not _valid(p) or not any(p.mask):
-                issues.append(Finding("UNKNOWN", check, f"probe={key}", reason="invalid probe"))
-                continue
-            where = _where(key, p)
             original, actual = baseline.get(key), captured.get(key)
+            if check == "cache_read":
+                if not isinstance(original, Score):
+                    issues.append(Finding("UNKNOWN", check, f"probe={key}", reason="missing row"))
+                    continue
+                p = original.probe
+            where = _where(key, p)
             left = _read(issues, check, where, source, p, original)
             right = _read(issues, check, where, check, p, actual)
-            if not left or not right or original is None:
+            if not left or not right:
                 continue
-            if check != "cache_read" and (
-                _same_source(original, actual)
-                or (
-                    check == "reference"
-                    and isinstance(cached, Mapping)
-                    and _same_source(original, cached.get(key))
-                )
-            ):
-                issues.append(Finding("UNKNOWN", check, where, reason="need independent baseline"))
             if -1 in left or -1 in right:
                 if not _complete(left, p) or not _complete(right, p):
                     continue
@@ -279,13 +287,13 @@ def check_dpo(
     groups: dict[int, dict[str, float | None]] = {}
     versions: dict[int, tuple[str, str]] = {}
     for key, p in probes.items():
-        if not _valid(p) or not any(p.mask) or p.pair_id is None or p.side is None:
-            issues.append(Finding("UNKNOWN", "pairs", f"probe={key}", reason="need pair and side"))
-            continue
-        sides = groups.setdefault(p.pair_id, {})
         where = _where(key, p)
         a = _read(issues, "pairs", where, "actor", p, actor.get(key))
         b = _read(issues, "pairs", where, "reference", p, ref.get(key))
+        if not _valid(p) or p.pair_id is None or p.side is None:
+            issues.append(Finding("UNKNOWN", "pairs", f"probe={key}", reason="need pair and side"))
+            continue
+        sides = groups.setdefault(p.pair_id, {})
         if p.side in sides:
             issues.append(Finding("UNKNOWN", "pairs", where, reason="ambiguous side"))
             sides[p.side] = None

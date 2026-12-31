@@ -98,6 +98,68 @@ def test_copies_of_one_cache_do_not_certify_the_reference():
     assert reference.check_scores(PROBES, None, cache, cached=stale).coverage["cache"] == "FAIL"
 
 
+def test_cache_write_needs_a_snapshot_even_if_the_lookup_is_now_correct():
+    live = [0, -1, -7]
+    snapshot = scores("cache", live.copy())
+    aliased = scores("cache", live)
+    live[2] = -2
+    read = scores("cache", live)
+    report = check(read, aliased)
+    assert report.coverage["reference"] == "PASS"
+    assert report.coverage["cache"] == report.coverage["cache_read"] == "UNKNOWN"
+    with pytest.raises(AssertionError, match="cache_read=UNKNOWN"):
+        report.assert_ok(require=("cache_read",))
+    report = check(read, snapshot)
+    assert report.coverage["reference"] == "PASS"
+    assert report.coverage["cache"] == report.coverage["cache_read"] == "FAIL"
+    check(read, scores("cache", live.copy())).assert_ok(require=("cache_read",))
+
+
+@pytest.mark.parametrize("reuse", ["source", "buffer"])
+@pytest.mark.parametrize("stage", ["read", "write"])
+def test_baseline_must_be_independent_across_probe_ids(reuse, stage):
+    # Repeat one probe. Each individual comparison uses different tags and buffers.
+    probes = {0: CHOSEN, 1: CHOSEN}
+    expected = {i: Score(CHOSEN, [0, -1, -2], f"capture-{i}") for i in probes}
+    clean = {i: Score(CHOSEN, [0, -1, -2], "cache") for i in probes}
+    crossed = {i: Score(CHOSEN, [0, -1, -2], "cache") for i in probes}
+    other = expected[1]
+    if reuse == "source":
+        crossed[0] = replace(crossed[0], source=other.source)
+    else:
+        crossed[0] = replace(crossed[0], logprobs=other.logprobs)
+    observed, cached = (crossed, clean) if stage == "read" else (clean, crossed)
+    report = reference.check_scores(probes, expected, observed, cached=cached)
+    assert report.coverage["reference"] == "UNKNOWN"
+    assert report.coverage["cache"] == ("UNKNOWN" if stage == "write" else "PASS")
+    assert report.coverage["cache_read"] == "PASS"
+
+
+def test_stale_write_and_faithful_read_have_separate_verdicts():
+    stale = replace(CHOSEN, version="v1")
+    cache = {**scores("cache"), 2: Score(stale, -3, "cache")}
+    read = {**scores("cache"), 2: Score(stale, [0, -1, -2], "cache")}
+    report = check(read, cache)
+    assert report.coverage["cache"] == report.coverage["reference"] == "FAIL"
+    assert report.coverage["cache_read"] == "PASS"
+    read[2] = Score(stale, -4, "cache")
+    assert check(read, cache).coverage["cache_read"] == "FAIL"
+    assert check(read, {}).coverage["cache_read"] == "UNKNOWN"
+
+
+def test_known_binding_conflicts_survive_missing_metadata():
+    stale = replace(CHOSEN, version="v1", config="")
+    read = {**scores("trainer"), 2: Score(stale, -3, "trainer")}
+    report = check(read, scores("cache"))
+    assert report.coverage["cache"] == "PASS"
+    assert report.coverage["reference"] == report.coverage["cache_read"] == "FAIL"
+    assert "differs in version" in str(report)
+    read[2] = Score(replace(CHOSEN, config=""), -3, "trainer")
+    assert check(read).coverage["reference"] == "UNKNOWN"
+    read[2] = Score(replace(CHOSEN, version="", side="rejected"), -3, "trainer")
+    assert dpo(reference=read).coverage["pairs"] == "FAIL"
+
+
 @pytest.mark.parametrize("tag", ["", "   ", " Unknown ", "default", "None", "N/A"])
 def test_missing_origin_or_version_does_not_certify_the_reference(tag):
     assert check(observed=scores(tag)).coverage["reference"] == "UNKNOWN"

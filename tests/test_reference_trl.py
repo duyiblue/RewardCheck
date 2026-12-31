@@ -109,3 +109,19 @@ def test_precomputed_reference_survives_actor_step(tmp_path):
     report = reference.check_scores(probes, baseline, misread, cached=cached)
     assert report.coverage["reference"] == "FAIL"
     assert report.coverage["cache"] == "PASS"
+
+
+@pytest.mark.trl
+def test_cache_read_detects_overlapping_tensor_views_across_probe_ids():
+    import torch
+
+    p = Probe((1, 2), (0, 1), (False, True), "plain", "raw", "v0")
+    probes = {0: p, 1: p}
+    storage = torch.tensor([[0, -2], [0, -2], [0, -2], [0, -2]])
+    expected = {i: Score(p, -2, "independent") for i in probes}
+    writes = {i: Score(p, storage[i], "cache") for i in probes}
+    reads = {i: Score(p, storage[i + 2], "cache") for i in probes}
+    reference.check_scores(probes, expected, reads, cached=writes).assert_ok()
+    reads[0] = Score(p, storage[1, :], "cache")
+    report = reference.check_scores(probes, expected, reads, cached=writes)
+    assert report.coverage["cache_read"] == "UNKNOWN"

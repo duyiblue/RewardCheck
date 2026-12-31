@@ -50,10 +50,25 @@ shift. Only selected tokens are compared. A scalar declares a masked sum. If eit
 capture is scalar, only the sum can be checked. The default absolute tolerance is
 `1e-5`. A pass covers these probes at the supplied precision and tolerance.
 
-Use the **same** `source` tag for every copy of a capture. A reused baseline source,
-shared mutable score storage, missing version or empty mask yields `UNKNOWN`. Tags
-depend on the collector. A label cannot prove where a score came from. Omitting
-`cached` leaves both cache checks `NOT_CHECKED`.
+Use the **same** `source` tag for every copy of a capture. The independent baseline
+must have distinct sources and storage from **all** trainer reads and cache writes,
+even under different probe IDs. Reuse makes `reference` inconclusive. A separate
+cache write can still be checked against the baseline if only the trainer read
+shares its source or storage. Tags depend on the collector. A label cannot prove
+where a score came from.
+
+Cache writes and reads can share a source tag. Save a separate snapshot at write
+time, for example with `scores.copy()` for a list of numbers or
+`scores.detach().clone()` for a tensor. If reads and writes share mutable score
+storage, the original values can be overwritten. Both `cache` and `cache_read`
+then lack evidence for a pass. The current read can still match the independent
+baseline. Omitting `cached` leaves both cache checks `NOT_CHECKED`.
+
+`cache_read` compares the actual write and read bindings and scores. Reading a
+stale row exactly as written can pass this comparison while `cache` and
+`reference` fail. Missing fields or an empty mask yield `UNKNOWN` unless known
+evidence conflicts. For example, a wrong version still fails if the scoring
+configuration is missing.
 
 ## Moving references
 
