@@ -1,0 +1,174 @@
+"""Independent probe scores, the trainer's loss inputs and the cache can disagree separately."""
+
+import math
+from dataclasses import replace
+
+import pytest
+
+from rewardcheck import reference
+from rewardcheck.reference import Probe, Score
+
+CHOSEN = Probe((9, 8, 7), (0, 1, 2), (False, True, True), "chat", "raw", "v0", 42, "chosen")
+REJECTED = replace(CHOSEN, tokens=(9, 6), positions=(0, 1), mask=(False, True), side="rejected")
+PROBES = {2: CHOSEN, 7: REJECTED}
+
+
+def scores(source, chosen=(0, -1, -2), rejected=(0, -4)):
+    return {7: Score(REJECTED, rejected, source), 2: Score(CHOSEN, chosen, source)}
+
+
+def check(observed=None, cached=None, **kwargs):
+    return reference.check_scores(
+        PROBES,
+        scores("original"),
+        observed if observed is not None else scores("trainer"),
+        cached=cached,
+        **kwargs,
+    )
+
+
+def test_same_frozen_probes_after_actor_update_and_cache_reordering():
+    cached = scores("cache", -3, -4)
+    for stage in ("init", "step 1"):
+        observed = scores(stage, (-99, -1, -2))  # masked prompt
+        check(observed, cached).assert_ok(require=("reference", "cache"))
+    drift = check(scores("step 2", (0, -0.5, -2.5)), cached)
+    assert drift.coverage["reference"] == "FAIL"  # unchanged total hides two errors
+    assert drift.coverage["cache"] == "PASS"
+    failure = next(f for f in drift.findings if f.status == "FAIL")
+    assert failure.position == "probe=2 pair=42 side=chosen token=1"
+    assert (failure.expected, failure.observed) == (-1, -0.5)
+    assert drift.next_probe
+    check(cached=cached).assert_ok()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("tokens", (1, 2, 3)),
+        ("positions", (1, 2, 3)),
+        ("mask", (False, False, True)),
+        ("template", "other template"),
+        ("config", "different temperature"),
+        ("version", "v1"),
+        ("pair_id", 100),
+        ("side", "rejected"),
+    ],
+)
+def test_stale_binding_fails_even_with_equal_scores(field, value):
+    row = replace(CHOSEN, **{field: value})
+    cached = {**scores("cache"), 2: Score(row, -3, "cache")}
+    report = check(cached=cached)
+    assert report.coverage["reference"] == "PASS"
+    assert report.coverage["cache"] == "FAIL"
+    assert "probe=2 pair=42 side=chosen" in str(report)
+    assert field in str(report)
+
+
+def test_swapped_cache_rows_and_swapped_completion_values():
+    cache = scores("cache")
+    swapped = check(cached={2: cache[7], 7: cache[2]})
+    assert swapped.status == "FAIL"
+    assert "side" in str(swapped)
+    corrupt = check(cached=scores("cache", -4, -3))
+    assert corrupt.coverage["cache"] == "FAIL"
+    assert "expected=-3 observed=-4" in str(corrupt)
+
+
+def test_missing_cache_is_optional_but_incomplete_capture_blocks_ci():
+    clean = check()
+    clean.assert_ok(require=("reference",))
+    with pytest.raises(AssertionError, match="cache=NOT_CHECKED"):
+        clean.assert_ok(require=("cache",))
+    assert check(cached={}).coverage["cache"] == "UNKNOWN"
+    partial = check(observed={7: Score(REJECTED, -7, "trainer")})
+    assert partial.status == "FAIL"
+    assert "probe=2" in str(partial) and "probe=7" in str(partial)
+
+
+def test_copies_of_one_cache_do_not_certify_the_reference():
+    cache = scores("disk")
+    report = reference.check_scores(PROBES, cache, scores("disk"), cached=cache)
+    assert report.coverage["reference"] == "UNKNOWN"
+    assert reference.check_scores(PROBES, None, cache).status == "UNKNOWN"
+    data = [0, -1, -2]
+    shared = reference.check_scores(PROBES, scores("base", data), scores("trainer", data))
+    assert shared.status == "UNKNOWN"
+    stale = {**cache, 7: replace(cache[7], probe=replace(REJECTED, version="old"))}
+    assert reference.check_scores(PROBES, None, cache, cached=stale).coverage["cache"] == "FAIL"
+
+
+@pytest.mark.parametrize("policy", ["periodic", "ema"])
+def test_each_snapshot_uses_its_own_independently_scored_version(policy):
+    after = replace(CHOSEN, version="v1")
+    probes = {1: CHOSEN, 2: after}
+    baseline = {1: Score(CHOSEN, -3, "original"), 2: Score(after, -8, "updated")}
+    read = {1: Score(CHOSEN, -3, "trainer"), 2: Score(after, -8, "trainer")}
+    reference.check_scores(probes, baseline, read, policy=policy).assert_ok()
+    assert reference.check_scores(probes, baseline, read).status == "FAIL"
+    read[2] = read[1]
+    assert reference.check_scores(probes, baseline, read, policy=policy).status == "FAIL"
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_nonfinite_selected_scores_fail(value):
+    assert check(scores("trainer", (0, value, -2))).status == "FAIL"
+
+
+@pytest.mark.parametrize("value", [(), (0, True, -1), (0, None, -1)])
+def test_incomplete_scores_are_unknown(value):
+    assert check(scores("trainer", value)).status == "UNKNOWN"
+
+
+def test_no_usable_probe_or_invalid_configuration_cannot_pass():
+    assert reference.check_scores({}, {}, {}).status == "UNKNOWN"
+    masked = replace(CHOSEN, mask=(False,) * 3)
+    observed = {2: Score(masked, 0, "trainer")}
+    expected = {2: Score(masked, 0, "base")}
+    assert reference.check_scores({2: masked}, expected, observed).status == "UNKNOWN"
+    assert check(atol=math.inf).status == "UNKNOWN"
+    assert check(policy="sampled").status == "UNKNOWN"
+    assert check(scores("trainer", -3.001), atol=0.01).ok
+    assert check(scores("trainer", -3.001), atol=0.0001).status == "FAIL"
+
+
+def dpo(**kwargs):
+    # Actor gap = -2 - (-5) = 3, reference gap = -3 - (-4) = 1.
+    defaults = {
+        "probes": PROBES,
+        "policy": scores("actor", (-100, -1, -1), (-10, -5)),
+        "reference": scores("trainer", -3, -4),
+        "margins": {42: 2.0},
+        "losses": {42: math.log1p(math.exp(-1))},
+        "beta": 0.5,
+    }
+    return reference.check_dpo(**{**defaults, **kwargs})
+
+
+def test_dpo_aligns_by_pair_id_and_sums_only_completion_tokens():
+    dpo().assert_ok(require=("pairs", "margin", "loss"))
+    report = dpo(margins={42: -2}, losses={42: 1.3})
+    assert report.coverage["margin"] == report.coverage["loss"] == "FAIL"
+    assert "pair=42" in str(report)
+    assert dpo(margins=None).coverage["margin"] == "NOT_CHECKED"
+
+
+def test_dpo_rejects_swapped_labels_even_when_loss_matches():
+    actor = scores("actor")
+    report = dpo(policy={7: actor[2], 2: actor[7]})
+    assert report.coverage["pairs"] == "FAIL"
+    assert "pair=42 side=chosen" in str(report)
+    assert report.coverage["loss"] == "UNKNOWN"
+
+
+def test_dpo_missing_duplicate_or_invalid_evidence_cannot_pass():
+    assert dpo(probes={2: CHOSEN}).status == "UNKNOWN"
+    assert dpo(probes={**PROBES, 3: CHOSEN}).status == "UNKNOWN"
+    assert dpo(losses={}).status == "UNKNOWN"
+    assert dpo(losses={42: math.nan}).status == "FAIL"
+    assert dpo(beta=0).status == "UNKNOWN"
+
+
+def test_dpo_stable_softplus_for_extreme_margins():
+    dpo(policy=scores("actor", -2000, -1), margins={42: -2000}, losses={42: 1000}).assert_ok()
+    dpo(policy=scores("actor", -1, -2002), margins={42: 2000}, losses={42: 0}).assert_ok()
