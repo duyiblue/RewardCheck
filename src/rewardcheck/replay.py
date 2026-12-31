@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 from ._arrays import _cell_problem, _plain
 from .report import Finding, _CoverageReport
 from .rollout import _ID, _ids, _integer, _where, check_loss, check_observations
+
+_WINDOW_CHECKS = ("continuity", "boundary", "successor")
 
 
 @dataclass(frozen=True)
@@ -38,7 +40,7 @@ class Result(_CoverageReport):
     counts: tuple[tuple[_ID, int], ...] = ()
     probes: ClassVar[dict[str, str]] = {
         "continuity": "Trace action IDs through the replay gather and final reward mask.",
-        "boundary": "Check environment, episode and raw ending flags before auto-reset.",
+        "boundary": "Check worker, environment, episode and raw ending flags before reset.",
         "successor": "Copy the final frame before reset and the sampled bootstrap input separately.",
         "counts": "Compare the sampler's planned starts with the batch after selection.",
     }
@@ -84,35 +86,43 @@ def check_windows(
         keys = _ids(draw.ids) if isinstance(draw, Draw) else None
         starts.append(keys[0] if keys else None)
         if not keys:
-            for check in ("continuity", "boundary", "successor"):
+            for check in _WINDOW_CHECKS:
                 findings.append(Finding("UNKNOWN", check, f"draw={i}", reason="need sampled IDs"))
             continue
-        first = None
+        origin: dict[str, int] = {}
+        composite = any(isinstance(k, tuple) for k in keys)
         for j, key in enumerate(keys):
             pos = _position(i, j, key)
             event = index.get(key) if key is not None else None
             last = j == len(keys) - 1
             if horizon and j == horizon:
                 findings.append(Finding("FAIL", "continuity", pos, horizon, len(keys), "too long"))
+            # Check each coordinate independently, even when only the ID is available.
+            worker = key[0] if isinstance(key, tuple) else None
+            for k, field in enumerate(("worker", "env", "episode", "step")):
+                if field == "worker" and not composite:
+                    continue
+                check = "continuity" if field == "step" else "boundary"
+                value = _plain(worker if field == "worker" else getattr(event, field, None))
+                valid = _integer(value)
+                if not valid and event is not None:
+                    findings.append(Finding("UNKNOWN", check, pos, reason=f"need integer {field}"))
+                if isinstance(key, tuple):
+                    if valid and key[k] != value:
+                        findings.append(Finding("FAIL", check, pos, key[k], value, f"ID {field}"))
+                    value = key[k]
+                elif not valid:
+                    continue
+                offset = j if field == "step" else 0
+                expected = origin.setdefault(field, value - offset) + offset
+                if value != expected:
+                    findings.append(
+                        Finding("FAIL", check, pos, expected, value, f"changed {field}")
+                    )
             if event is None:
-                for check in (
-                    ("continuity", "boundary", "successor") if last else ("continuity", "boundary")
-                ):
+                for check in _WINDOW_CHECKS if last else _WINDOW_CHECKS[:2]:
                     findings.append(Finding("UNKNOWN", check, pos, reason="need a unique event"))
                 continue
-            env, episode, step = _plain((event.env, event.episode, event.step))
-            if not all(map(_integer, (env, episode, step))):
-                for check in ("continuity", "boundary"):
-                    findings.append(
-                        Finding("UNKNOWN", check, pos, reason="need integer coordinates")
-                    )
-            elif first is None:
-                first = env, episode, step - j
-            elif (env, episode) != first[:2]:
-                findings.append(Finding("FAIL", "boundary", pos, reason="changed env or episode"))
-            elif step != first[2] + j:
-                findings.append(Finding("FAIL", "continuity", pos, first[2] + j, step, "step gap"))
-
             flags = _plain((event.terminated, event.truncated))
             known = [flag for flag in flags if not _cell_problem(flag, True)[0]]
             if len(known) < 2:
@@ -127,8 +137,12 @@ def check_windows(
                 reason = "need both the collection frame and the sampled successor"
                 findings.append(Finding("UNKNOWN", "successor", pos, reason=reason))
             elif last:
+                frame = event.successor
+                if frame is draw.successor and isinstance(frame, MutableMapping):
+                    reason = "the captures share a mutable frame mapping"
+                    findings.append(Finding("UNKNOWN", "successor", pos, reason=reason))
                 result = check_observations(
-                    _frame(event.successor), _frame(draw.successor), actor_ids=[0], stored_ids=[0]
+                    _frame(frame), _frame(draw.successor), actor_ids=[0], stored_ids=[0]
                 )
                 for f in result.findings:
                     if f.status != "PASS":
@@ -142,7 +156,7 @@ def check_windows(
             consumed_ids=None if draws is None else starts,
         )
         findings.extend(replace(f, check="counts") for f in plan.findings)
-    for name in ("continuity", "boundary", "successor"):
+    for name in _WINDOW_CHECKS:
         if not any(f.check == name for f in findings):
             findings.append(
                 Finding("PASS" if starts else "UNKNOWN", name, reason=f"{len(starts)} draws")

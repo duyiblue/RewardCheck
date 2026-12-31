@@ -119,3 +119,27 @@ def test_discount_does_not_need_a_boundary_or_value():
     assert result.coverage["discount"] == "PASS"
     assert result.coverage["target"] == "UNKNOWN"
     assert result.deltas == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"allowed": None},
+        {"gamma": None},
+        {"rtol": -1},
+        {"lengths": [2, 1, 2]},  # incomplete first row
+    ],
+)
+def test_missing_inputs_cannot_hide_an_active_nonfinite_reward(changes):
+    kwargs = {"lengths": [1, 1, 2], "rewards": [[math.nan], [4], [5, 6, math.nan]]}
+    result = check(**{**kwargs, **changes})
+    assert result.coverage["target"] == "FAIL"
+    assert "FAIL target draw=0 offset=0 reward is not finite" in str(result)
+    assert "draw=2 offset=2" not in str(result)  # padding
+    assert result.deltas[0] is None
+
+
+def test_invalid_gamma_does_not_hide_nonfinite_measurements():
+    result = check(gamma=None, targets=[3, math.inf, 9], discounts=[math.nan, 0.5, 0.25])
+    assert "FAIL target draw=1" in str(result)
+    assert "FAIL discount draw=0" in str(result)

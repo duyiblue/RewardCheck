@@ -126,3 +126,71 @@ def test_missing_draw_log_differs_from_an_empty_batch():
     empty = replay.check_windows(EVENTS, [], n_steps=1, expected_starts=[0])
     assert missing.coverage["counts"] == "UNKNOWN"
     assert empty.coverage["counts"] == "FAIL"
+
+
+def test_local_coordinates_cannot_join_workers_in_one_window():
+    first, remote = (1, 0, 10, 0), (2, 0, 10, 1)
+
+    def check(second):
+        events = [replace(EVENTS[0], id=first), replace(EVENTS[1], id=second)]
+        draws = [replay.Draw([first, second], [0.2])]
+        return replay.check_windows(events, draws, n_steps=2, expected_starts=[first])
+
+    result = check(remote)
+    assert result.coverage["boundary"] == "FAIL"
+    assert "draw=0 offset=1 worker=2" in str(result)
+    with pytest.raises(AssertionError, match="boundary=FAIL"):
+        result.assert_ok(require=("boundary",))
+    check((1, 0, 10, 1)).assert_ok(require=("continuity", "boundary", "successor", "counts"))
+    assert check(1).coverage["boundary"] == "UNKNOWN"  # worker missing on the second ID
+
+
+@pytest.mark.parametrize(
+    "field,check", [("env", "boundary"), ("episode", "boundary"), ("step", "continuity")]
+)
+def test_composite_id_must_agree_with_event(field, check):
+    key = (3, 0, 10, 0)
+    event = replace(EVENTS[0], id=key, **{field: 7})
+    result = replay.check_windows([event], [replay.Draw([key], [0.1])], n_steps=1)
+    assert result.coverage[check] == "FAIL"
+    assert "draw=0 offset=0" in str(result)
+    assert "observed=7" in str(result)
+
+
+@pytest.mark.parametrize(
+    "changes,failed,missing",
+    [
+        ({"env": 1, "step": None}, "boundary", "continuity"),
+        ({"episode": 11, "env": None}, "boundary", "boundary"),
+        ({"step": 2, "episode": None}, "continuity", "boundary"),
+    ],
+)
+def test_missing_coordinate_cannot_hide_a_contradiction(changes, failed, missing):
+    events = [EVENTS[0], replace(EVENTS[1], **changes)]
+    result = replay.check_windows(events, [replay.Draw([0, 1], [0.2])], n_steps=2)
+    assert result.coverage[failed] == "FAIL"
+    assert f"FAIL {failed} draw=0 offset=1" in str(result)
+    assert f"UNKNOWN {missing} draw=0 offset=1" in str(result)
+
+
+def test_reused_frame_mapping_is_not_an_independent_snapshot():
+    frame = {"obs": (1, 2)}
+    event = replace(EVENTS[2], successor=frame)
+    snapshot = replace(event, successor=frame.copy())
+
+    def check(source):
+        return replay.check_windows([source], [replay.Draw([2], frame)], n_steps=1)
+
+    check(snapshot).assert_ok(require=("successor",))
+    frame["obs"] = (10, 20)
+    with pytest.raises(AssertionError, match="successor=UNKNOWN"):
+        check(event).assert_ok(require=("successor",))
+    assert check(snapshot).coverage["successor"] == "FAIL"
+
+
+def test_tuple_ids_expose_cross_worker_draw_even_without_an_event_log():
+    keys = [(1, 0, 10, 0), (2, 0, 10, 1)]
+    result = replay.check_windows(None, [replay.Draw(keys)], n_steps=2)
+    assert result.coverage["boundary"] == "FAIL"
+    assert result.coverage["successor"] == "UNKNOWN"
+    assert "changed worker" in str(result)

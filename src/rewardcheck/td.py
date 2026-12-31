@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 
 from ._arrays import _cell_problem, _finite, _plain, _shared
 from .report import Finding, _CoverageReport
-from .rollout import _integer, _tolerance
+from .rollout import _TOLERANCE, _integer, _tolerance
 
 _Values = tuple[float | None, ...]
 
@@ -39,19 +39,13 @@ def _target(
     i: int,
     rewards: Any,
     size: int,
-    rate: float,
+    rate: float | None,
     bootstrap: Any,
     coefficient: float | None,
     issues: list[Finding],
 ) -> float | None:
     pos = f"draw={i}"
     row = rewards if isinstance(rewards, (list, tuple)) else [rewards]
-    if coefficient is None:
-        issues.append(Finding("UNKNOWN", "target", pos, reason="need length and boundary rule"))
-        return None
-    if len(row) < size:
-        issues.append(Finding("UNKNOWN", "target", pos, reason="incomplete reward window"))
-        return None
     active = row[:size]
     before = len(issues)
     for j, reward in enumerate(active):
@@ -62,6 +56,11 @@ def _target(
     status, why = _cell_problem(value, False)
     if status:
         issues.append(Finding(status, "target", pos, reason=f"bootstrap {why}"))
+    if coefficient is None or rate is None:
+        issues.append(Finding("UNKNOWN", "target", pos, reason="need gamma, length and mask"))
+        return None
+    if len(row) < size:
+        issues.append(Finding("UNKNOWN", "target", pos, reason="incomplete reward window"))
     if len(issues) != before:
         return None
     try:
@@ -100,8 +99,9 @@ def check_arrays(
     if coefficients is not None:
         requested["bootstrap_coefficient"] = coefficients
     boundary = "scalar Bellman targets"
-    if not n or _cell_problem(rate, False)[0] or not 0 <= rate <= 1 or limits is None:
-        reason = "need nonempty lengths, gamma in [0, 1] and finite nonnegative tolerances"
+    rate = float(rate) if not _cell_problem(rate, False)[0] and 0 <= rate <= 1 else None
+    if not n:
+        reason = "need nonempty lengths"
         return Result(tuple(Finding("UNKNOWN", k, reason=reason) for k in requested), boundary)
     rows = _plain(rewards)
     if not isinstance(rows, (list, tuple)) or len(rows) != n:
@@ -123,9 +123,11 @@ def check_arrays(
         status, why = _cell_problem(actual, False)
         if status:
             issues.append(Finding(status, name, pos, reason=f"observed {name} {why}"))
+        elif limits is None:
+            issues.append(Finding("UNKNOWN", name, pos, reason=_TOLERANCE))
         elif expected is None:
-            if name != "target":  # _target already recorded the missing inputs
-                issues.append(Finding("UNKNOWN", name, pos, reason="need length and boundary rule"))
+            if name != "target":
+                issues.append(Finding("UNKNOWN", name, pos, reason="need gamma and valid inputs"))
         else:
             if not math.isclose(actual, expected, abs_tol=limits[0], rel_tol=limits[1]):
                 issues.append(Finding("FAIL", name, pos, expected, actual))
@@ -133,7 +135,8 @@ def check_arrays(
         return None
 
     for i, size in enumerate(sizes):
-        discount = float(rate) ** size if _integer(size) and _finite(size) and size > 0 else None
+        size = size if _integer(size) and _finite(size) and size > 0 else 0
+        discount = rate**size if rate is not None and size else None
         valid = not _cell_problem(flags[i], True)[0]
         coefficient = discount * flags[i] if discount is not None and valid else None
         expected_discounts.append(discount)
@@ -142,7 +145,7 @@ def check_arrays(
             compare("discount", i, discount)
         if coefficients is not None:
             compare("bootstrap_coefficient", i, coefficient)
-        target = _target(i, rows[i], size, float(rate), values[i], coefficient, issues)
+        target = _target(i, rows[i], size, rate, values[i], coefficient, issues)
         deltas.append(compare("target", i, target))
     for name in requested:
         if not any(f.check == name for f in issues):

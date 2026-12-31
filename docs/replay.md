@@ -10,7 +10,9 @@ Copy the next observation **before auto-reset**. For an auto-resetting vector en
 read the final observation supplied with the transition. Keep the original termination
 and truncation flags, environment, episode and step. Assign a stable integer action ID
 or a `(worker, env, episode, step)` tuple as in [rollout](../src/rewardcheck/rollout.py).
-A ring-buffer slot alone loses identity when overwritten.
+Use one ID format per draw. With integer IDs, give each environment a globally unique
+number across workers. With tuple IDs, keep the environment, episode and step in sync
+with the collection event. A ring-buffer slot alone loses identity when overwritten.
 
 ```python
 from rewardcheck import replay, td
@@ -36,11 +38,15 @@ the learner bootstraps on timeouts. This check assumes a window stops at the fir
 event or at `n_steps`. Exclude incomplete buffer tails with other stopping rules.
 
 - `continuity` checks step order within an episode and the maximum length.
-- `boundary` checks environment, episode and stopping conditions.
+- `boundary` checks environment, episode, stopping conditions and the worker in tuple IDs.
+  Switching workers fails even when their local environment and episode numbers match.
+  Mixing integer and tuple IDs leaves worker identity unknown. A missing step makes
+  continuity uncertain, while a known change of environment still fails the boundary check.
 - `successor` compares the two copies of the last transition's next observation exactly.
   Use numeric arrays or matching dictionaries of arrays in the same representation.
-  Missing copies or shared mutable storage yield `UNKNOWN`. Identical values cannot
-  distinguish different frames with the same contents.
+  Missing copies or shared mutable storage yield `UNKNOWN`. Copy both the dictionary
+  and its mutable fields. Reusing the same dictionary is ambiguous even for immutable
+  field values. Identical values cannot distinguish different frames with the same contents.
 - `counts` compares start IDs including repeats, in any order, against an independent
   sampling plan. Omit `expected_starts` for unplanned draws. Counts are still listed,
   and that coverage entry is `NOT_CHECKED`.
@@ -72,7 +78,9 @@ assert targets.deltas == (0, 0, 0)
 ```
 
 Keep every column in draw order. Supply reward rows of varying lengths or right-pad
-them. Only the first `lengths[i]` entries count. Flat rewards work for one-step targets.
+them. Only the first `lengths[i]` entries count. A nonfinite reward in that range fails
+the target check even if the bootstrap rule is missing or the row ends early. Padding
+after the active range is ignored. Flat rewards work for one-step targets.
 Other vectors accept shapes `[draw]` and `[draw, 1]`. A missing bootstrap value is safe
 when its coefficient is zero. Comparisons use `math.isclose` with `atol=1e-5` and
 `rtol=0` by default.
