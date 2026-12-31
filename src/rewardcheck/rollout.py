@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ._arrays import _cell_problem, _grid, _plain, _shape, _shared, _snapshot
-from .report import Finding, Report
+from .report import Finding, _CoverageReport
 
 _ID = int | tuple[int, int, int, int]
 _Records = list[_ID | None]
@@ -31,27 +31,12 @@ _PROBES = {
 
 
 @dataclass(frozen=True)
-class Result(Report):
+class Result(_CoverageReport):
     """Sample counts refer to actions, valid mask cells or loss uses, including repeats."""
 
+    probes = _PROBES
     expected: int | None = None
     observed: int | None = None
-
-    @property
-    def coverage(self) -> dict[str, str]:
-        return {name: self._check_status(name) for name in _PROBES}
-
-    @property
-    def next_probe(self) -> str:
-        status = self.status
-        if status == "PASS":
-            return ""
-        return next((_PROBES[f.check] for f in self.findings if f.status == status), "")
-
-    def __str__(self) -> str:
-        details = " ".join(f"{name}={status}" for name, status in self.coverage.items())
-        text = f"{super().__str__()}\n  coverage: {details}"
-        return f"{text}\n  next: {self.next_probe}" if self.next_probe else text
 
 
 def _integer(x: Any) -> bool:
