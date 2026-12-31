@@ -115,4 +115,4 @@ class _CoverageReport(Report):
     def __str__(self) -> str:
         details = " ".join(f"{name}={status}" for name, status in self.coverage.items())
         text = f"{super().__str__()}\n  coverage: {details}"
-        return f"{text}\n  next: {self.next_probe}" if self.next_probe else text
+        return f"{text}\n  next: {probe}" if (probe := self.next_probe) else text
