@@ -1,6 +1,8 @@
 """Independent probe scores, the trainer's loss inputs and the cache can disagree separately."""
 
 import math
+import random
+import struct
 from dataclasses import replace
 
 import pytest
@@ -306,3 +308,213 @@ def test_dpo_keeps_separate_pairs_when_rows_are_interleaved():
     assert report.status == "FAIL"
     assert "pair=13" in str(report)
     assert "pair=42" not in str(report)
+
+
+def f32(x):
+    return struct.unpack("f", struct.pack("f", x))[0]
+
+
+def running_sum(values):
+    """The least accurate sum a trainer is likely to use, rounding after every token."""
+    out = 0.0
+    for x in values:
+        out = f32(out + x)
+    return out
+
+
+def completion(rng, count, mean, pair=0, side="chosen"):
+    span = tuple(range(count + 1))
+    p = Probe(span, span, (False, *[True] * count), "chat", "raw", "v0", pair, side)
+    return p, [f32(-rng.expovariate(1 / mean)) for _ in range(count)]
+
+
+@pytest.mark.parametrize("count", [2, 65, 500, 3000])
+def test_adding_a_long_completion_in_float32_is_not_drift(count):
+    rng = random.Random(count)
+    for _ in range(5):
+        p, logps = completion(rng, count, 1.0)
+        base = {0: Score(p, [0.0, *logps], "original")}
+        read = {0: Score(p, running_sum(logps), "trainer")}
+        report = reference.check_scores({0: p}, base, read)
+        assert report.status != "FAIL", report
+        exact = {0: Score(p, f32(math.fsum(logps)), "trainer")}
+        reference.check_scores({0: p}, base, exact, cached=exact).assert_ok(
+            require=("reference", "cache", "cache_read")
+        )
+        # Per-token vectors keep the strict limit however long the completion is.
+        moved = {0: Score(p, [0.0, logps[0] - 2e-5, *logps[1:]], "trainer")}
+        report = reference.check_scores({0: p}, base, moved)
+        assert "FAIL reference probe=0 pair=0 side=chosen token=1" in str(report)
+        # A total can hide that much rounding, never a real change of the policy.
+        moved = {0: Score(p, math.fsum(logps) - 0.05, "trainer")}
+        assert reference.check_scores({0: p}, base, moved).status == "FAIL"
+
+
+def test_a_sum_never_passes_beyond_the_cap_and_an_explicit_limit_is_final():
+    p, logps = completion(random.Random(0), 3000, 1.0)
+    base, exact = {0: Score(p, [0.0, *logps], "original")}, math.fsum(logps)
+
+    def status(gap, **kwargs):
+        read = {0: Score(p, exact + gap, "trainer")}
+        return reference.check_scores({0: p}, base, read, **kwargs).status
+
+    assert [status(x) for x in (0.0009, 0.0011, 0.1)] == ["PASS", "UNKNOWN", "FAIL"]
+    assert [status(x, atol=1e-5) for x in (0, 2e-5)] == ["PASS", "FAIL"]
+    assert status(0.1, atol=0.2) == "PASS"
+
+
+def test_a_stored_sum_is_read_back_without_a_summation_allowance():
+    p, _ = completion(random.Random(0), 3000, 1.0)
+    base = {0: Score(p, -3000.0, "original")}
+    cached = {0: Score(p, -3000.0, "cache")}
+    # Two totals may differ by this much, but one stored number may only be cast.
+    read = {0: Score(p, -3000.0006, "cache")}
+    report = reference.check_scores({0: p}, base, read, cached=cached)
+    assert report.coverage["reference"] == "PASS"
+    assert report.coverage["cache_read"] != "PASS"
+
+
+def trained_dpo(rng, beta, counts, drift):
+    """One pair whose margin and loss are rounded to float32 after every operation."""
+    probes, policy, ref, sums = {}, {}, {}, []
+    for key, (side, count) in enumerate(zip(("chosen", "rejected"), counts, strict=True)):
+        p, old = completion(rng, count, 1.0, pair=5, side=side)
+        new = [f32(x * (1 + drift * rng.random())) for x in old]
+        probes[key] = p
+        policy[key], ref[key] = [0.0, *new], [0.0, *old]
+        sums += [running_sum(new), running_sum(old)]
+    pc, rc, pr, rr = sums
+    routes = (
+        f32(f32(pc - rc) - f32(pr - rr)),
+        f32(f32(pc - pr) - f32(rc - rr)),
+        f32(f32(beta * f32(pc - rc)) - f32(beta * f32(pr - rr))) / beta,
+    )
+    return probes, policy, ref, sums, routes
+
+
+def dpo_loss(z):
+    return f32(max(0.0, -z) + math.log1p(math.exp(-abs(z))))
+
+
+@pytest.mark.parametrize("beta", [0.1, 1.0])
+@pytest.mark.parametrize(
+    ("counts", "drift"), [((40, 700), 0.0), ((40, 700), 1e-4), ((40, 700), 0.3), ((900, 900), 0.9)]
+)
+def test_a_small_margin_between_large_scores_is_not_a_mismatch(beta, counts, drift):
+    rng = random.Random(3)
+    for _ in range(8):
+        probes, policy, ref, (pc, rc, pr, rr), routes = trained_dpo(rng, beta, counts, drift)
+        consumed = (
+            {0: Score(probes[0], pc, "actor"), 1: Score(probes[1], pr, "actor")},
+            {0: Score(probes[0], rc, "ref"), 1: Score(probes[1], rr, "ref")},
+        )
+        tokens = tuple(
+            {k: Score(probes[k], v, tag) for k, v in rows.items()}
+            for rows, tag in ((policy, "actor"), (ref, "ref"))
+        )
+        for margin in routes:
+            loss = dpo_loss(f32(beta * margin))
+            results = {"margins": {5: margin}, "losses": {5: loss}, "beta": beta}
+            reference.check_dpo(probes, *consumed, **results).assert_ok(
+                require=("pairs", "margin", "loss")
+            )
+            # Only the trainer knows how it added these tokens.
+            report = reference.check_dpo(probes, *tokens, **results)
+            assert report.status != "FAIL", report
+            wrong = {**results, "margins": {5: margin + 0.05}, "losses": {5: loss + 0.05}}
+            report = reference.check_dpo(probes, *consumed, **wrong)
+            assert report.coverage["margin"] == report.coverage["loss"] == "FAIL"
+
+
+def test_a_swapped_near_zero_margin_cannot_hide_behind_large_scores():
+    # Scores near -2048 are stored in steps of 2.4e-4, so this margin is exact.
+    p, q = replace(CHOSEN, pair_id=5), replace(REJECTED, pair_id=5)
+    probes, step = {0: p, 1: q}, 2.0**-12
+    policy = {0: Score(p, -2100 + step, "actor"), 1: Score(q, -2100.0, "actor")}
+    ref = {0: Score(p, -2100.0, "ref"), 1: Score(q, -2100.0, "ref")}
+
+    def check(margin, policy=policy):
+        z = 0.1 * margin
+        losses = {5: math.log1p(math.exp(-z))}
+        return reference.check_dpo(
+            probes, policy, ref, beta=0.1, margins={5: margin}, losses=losses
+        )
+
+    check(step).assert_ok(require=("margin", "loss"))
+    assert check(-step).coverage["margin"] == "UNKNOWN"
+    assert "float32 rounding could explain" in str(check(-step))
+    assert check(-40 * step).coverage["margin"] == "FAIL"
+    # A total added up again outside the trainer differs in the last digits only.
+    again = {**policy, 0: Score(p, -2100 + 1.4 * step, "actor")}
+    assert check(step, again).coverage["margin"] == "UNKNOWN"
+
+
+def test_a_saturated_loss_gets_no_allowance_from_its_large_scores():
+    p, q = replace(CHOSEN, pair_id=5), replace(REJECTED, pair_id=5)
+    policy = {0: Score(p, -100.0, "actor"), 1: Score(q, -4100.0, "actor")}
+    ref = {0: Score(p, -100.0, "ref"), 1: Score(q, -4060.0, "ref")}
+
+    def check(margin, loss):
+        results = {"margins": {5: margin}, "losses": {5: loss}}
+        return reference.check_dpo({0: p, 1: q}, policy, ref, beta=1.0, **results).coverage
+
+    # At a margin of 40 the loss is flat, so an error in one cannot excuse the other.
+    assert check(40.0005, 0.0) == {**check(40.0, 0.0), "margin": "PASS", "loss": "PASS"}
+    assert check(40.0, 5e-4)["loss"] == "FAIL"
+
+
+class Half:
+    def __init__(self, rows, dtype="torch.bfloat16"):
+        self.rows, self.dtype = rows, dtype
+
+    def tolist(self):
+        return self.rows
+
+
+def test_half_precision_scores_are_too_coarse_to_certify_a_reference():
+    stored = scores("cache", Half([0.0, -1.0, -2.0]), Half(-4.0))
+    report = check(cached=stored)
+    assert report.coverage["cache"] == "UNKNOWN" and "bfloat16 is too coarse" in str(report)
+    assert report.coverage["reference"] == "PASS"
+    # Reading back the same stored numbers is exact, and a cast in between is not.
+    trainer = scores("cache", Half([0.0, -1.0, -2.0]), Half(-4.0))
+    assert check(trainer, stored).coverage["cache_read"] == "PASS"
+    assert check(scores("cache"), stored).coverage["cache_read"] == "UNKNOWN"
+    other = scores("cache", Half([0.0, -1.0, -2.0078125]), Half(-4.0))
+    assert check(other, stored).coverage["cache_read"] == "FAIL"
+    # A baseline in half precision is no better than such a read.
+    half = scores("original", Half([0.0, -1.0, -2.0]), Half(-4.0))
+    report = reference.check_scores(PROBES, half, scores("trainer"))
+    assert report.status == "UNKNOWN" and "UNKNOWN reference probe=2" in str(report)
+    assert reference.check_scores(PROBES, half, scores("trainer", -3)).status == "UNKNOWN"
+    # Neither hides a clear contradiction or a nonfinite score.
+    wrong = check(scores("trainer", Half([0.0, -1.0, -2.5])))
+    assert "FAIL reference probe=2 pair=42 side=chosen token=2" in str(wrong)
+    assert check(scores("trainer", Half(-9.0))).status == "FAIL"
+    assert check(scores("trainer", Half([0.0, math.nan, -2.0]))).status == "FAIL"
+
+
+def test_half_precision_in_a_dpo_loss():
+    exact = {"margins": {42: 2.0}, "losses": {42: math.log1p(math.exp(-1))}}
+    policy = scores("actor", Half(-2.0), Half(-5.0))
+    dpo(policy=policy, **exact).assert_ok()  # these inputs reproduce wider results
+    report = dpo(policy=policy, margins={42: 2.01}, losses={42: 0.312})
+    assert report.coverage["margin"] == report.coverage["loss"] == "UNKNOWN"
+    assert dpo(policy=policy, margins={42: 3.0}).coverage["margin"] == "FAIL"
+    # A bfloat16 trainer rounds log(2) itself, whatever format its loss is logged in.
+    same = scores("actor", Half(-0.5), Half(-0.5)), scores("trainer", Half(-0.5), Half(-0.5))
+    rounded = {"margins": {42: 0.0}, "losses": {42: 0.69140625}, "beta": 0.01}
+    assert dpo(policy=same[0], reference=same[1], **rounded).coverage["loss"] == "UNKNOWN"
+    report = dpo(margins={42: Half(2.0)}, losses={42: Half(0.3125)})
+    assert report.coverage["margin"] == report.coverage["loss"] == "UNKNOWN"
+    report = dpo(margins={42: Half(2.5)}, losses={42: Half(0.5)})
+    assert report.coverage["margin"] == report.coverage["loss"] == "FAIL"
+
+
+def test_a_repeated_side_makes_its_pair_ambiguous():
+    probes = {**PROBES, 3: CHOSEN}
+    policy = {**scores("actor", -2, -5), 3: Score(CHOSEN, -2, "actor")}
+    ref = {**scores("trainer", -3, -4), 3: Score(CHOSEN, -3, "trainer")}
+    report = dpo(probes=probes, policy=policy, reference=ref)
+    assert report.coverage["pairs"] == "UNKNOWN" and "ambiguous side" in str(report)
+    assert report.coverage["loss"] == "UNKNOWN"

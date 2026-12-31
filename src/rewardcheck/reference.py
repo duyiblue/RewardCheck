@@ -7,7 +7,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar
 
-from ._arrays import _cell_problem, _plain, _shared
+from ._arrays import _cell_problem, _logged, _shared
+from ._rounding import Noise, recorded, rounding, settle, total
 from .report import Finding, _CoverageReport, debugging
 
 
@@ -116,7 +117,7 @@ def _read(
     if not _tag(row.source):
         issue("UNKNOWN", "needs a capture source")
     try:
-        values = _plain(row.logprobs)
+        values = _logged(row.logprobs)
     except Exception:
         if debugging():
             raise
@@ -145,11 +146,34 @@ def _complete(scores: dict[int, float], p: Probe) -> bool:
     return -1 in scores or len(scores) == sum(p.mask)
 
 
+def _added(scores: dict[int, float], count: int) -> Noise:
+    """Summing count scores one after another loses about sqrt(count) roundings of the total."""
+    size = math.fsum(map(abs, scores.values()))
+    return rounding((4 + math.sqrt(count)) * size, recorded(*scores.values()))
+
+
+def _consumed(scores: dict[int, float]) -> Noise:
+    """Rounding of a sum the trainer formed itself. A captured sum should already be exact."""
+    noise = _added(scores, len(scores))
+    return noise._replace(likely=0.0) if -1 in scores else noise
+
+
+def _softplus(x: float) -> float:
+    return max(0.0, x) + math.log1p(math.exp(-abs(x)))
+
+
 def _compare(
-    issues: list[Finding], check: str, where: str, expected: float, actual: Any, atol: float
+    issues: list[Finding],
+    check: str,
+    where: str,
+    expected: float,
+    actual: Any,
+    noise: Noise,
+    atol: float | None,
+    coarse: str = "",
 ) -> None:
     try:
-        actual = _plain(actual)
+        actual = _logged(actual)
     except Exception:
         if debugging():
             raise
@@ -158,8 +182,10 @@ def _compare(
     problem, why = _cell_problem(actual, flag=False)
     if problem:
         issues.append(Finding(problem, check, where, reason=why))
-    elif not math.isclose(expected, actual, abs_tol=atol, rel_tol=0):
-        issues.append(Finding("FAIL", check, where, expected, actual))
+        return
+    status, why = settle(expected, actual, noise, atol, coarse)
+    if status != "PASS":
+        issues.append(Finding(status, check, where, expected, actual, why))
 
 
 def _capture(
@@ -175,9 +201,9 @@ def _capture(
     return rows if isinstance(rows, Mapping) else {}
 
 
-def _ready(probes: Mapping[int, Probe], atol: float) -> bool:
+def _ready(probes: Mapping[int, Probe], atol: float | None) -> bool:
     valid_ids = isinstance(probes, Mapping) and bool(probes) and all(map(_id, probes))
-    return valid_ids and not _cell_problem(atol, flag=False)[0] and atol >= 0
+    return valid_ids and (atol is None or (not _cell_problem(atol, flag=False)[0] and atol >= 0))
 
 
 def _sources(group: Mapping[int, Score] | None) -> tuple[set[str], list[Any]]:
@@ -193,13 +219,16 @@ def check_scores(
     policy: str = "frozen",
     *,
     cached: Mapping[int, Score] | None = None,
-    atol: float = 1e-5,
+    atol: float | None = None,
 ) -> Result:
     """Compare trainer reads and optional cache writes to independently scored probes.
 
     Use the same baseline across actor updates for a frozen reference. For periodic
     sync or EMA, score independent parameter snapshots at the declared versions.
     Each mapping is keyed by the requested probe ID, even if a wrong row was served.
+
+    The default tolerance is 1e-5 per token. A sum over many tokens also allows for float32
+    rounding, up to 1e-3. Pass atol to apply one fixed limit instead.
     """
     boundary = "reference scores on supplied probes only"
     checks = {"reference": (expected, observed)}
@@ -246,16 +275,27 @@ def check_scores(
             right = _read(issues, check, where, check, p, actual)
             if not left or not right:
                 continue
-            if -1 in left or -1 in right:
-                if not _complete(left, p) or not _complete(right, p):
+            single = -1 in left, -1 in right
+            if single[0] != single[1] or (single[0] and check != "cache_read"):
+                # Two captures of one total, each with its own rounding.
+                if _complete(left, p) and _complete(right, p):
+                    coarse = recorded(*left.values(), *right.values())
+                    noise = total(_added(left, sum(p.mask)), _added(right, sum(p.mask)))
+                    x, y = math.fsum(left.values()), math.fsum(right.values())
+                    _compare(issues, check, where, x, y, noise, atol, coarse)
+                continue
+            for i, x in left.items():
+                if i not in right:
                     continue
-                _compare(
-                    issues, check, where, math.fsum(left.values()), math.fsum(right.values()), atol
-                )
-            else:
-                for i, x in left.items():
-                    if i in right:
-                        _compare(issues, check, f"{where} token={i}", x, right[i], atol)
+                y, coarse = right[i], recorded(x, right[i])
+                noise = rounding(4 * abs(x))
+                if check == "cache_read":
+                    # A stored number is at most cast. Two copies in one format hide nothing.
+                    noise = rounding(abs(x))
+                    if recorded(x) == recorded(y):
+                        x, y, coarse = float(x), float(y), ""
+                spot = where if i == -1 else f"{where} token={i}"
+                _compare(issues, check, spot, x, y, noise, atol, coarse)
         if len(issues) == start:
             issues.append(Finding("PASS", check, reason=f"{len(probes)} {policy} probes"))
     return Result(tuple(issues), boundary)
@@ -269,9 +309,13 @@ def check_dpo(
     beta: float,
     losses: Mapping[int, float],
     margins: Mapping[int, float] | None = None,
-    atol: float = 1e-5,
+    atol: float | None = None,
 ) -> Result:
-    """Check standard sigmoid DPO from consumed scores. Check reference identity separately."""
+    """Check standard sigmoid DPO from consumed scores. Check reference identity separately.
+
+    The default tolerance is 1e-5 and allows for float32 rounding of the scores and their
+    differences, up to 1e-3. Pass atol to apply one fixed limit instead.
+    """
     boundary = "standard sigmoid DPO, supplied completion scores"
     outputs = {"loss": losses}
     if margins is not None:
@@ -284,7 +328,7 @@ def check_dpo(
     issues: list[Finding] = []
     actor = _capture(probes, policy, issues, "pairs", "actor")
     ref = _capture(probes, reference, issues, "pairs", "reference")
-    groups: dict[int, dict[str, float | None]] = {}
+    groups: dict[int, dict[str, tuple[float, float, Noise] | None]] = {}
     versions: dict[int, tuple[str, str]] = {}
     for key, p in probes.items():
         where = _where(key, p)
@@ -303,23 +347,30 @@ def check_dpo(
                 issues.append(Finding("FAIL", "pairs", where, reason="mixed versions within pair"))
                 sides[p.side] = None
             else:
-                sides[p.side] = math.fsum(a.values()) - math.fsum(b.values())
+                noise = total(_consumed(a), _consumed(b))
+                sides[p.side] = math.fsum(a.values()), math.fsum(b.values()), noise
         else:
             sides[p.side] = None
-    results: dict[int, dict[str, float]] = {}
+    results: dict[int, dict[str, tuple[float, Noise]]] = {}
     for pair, sides in groups.items():
         chosen, rejected = sides.get("chosen"), sides.get("rejected")
         where = f"pair={pair}"
         if chosen is None or rejected is None:
             issues.append(Finding("UNKNOWN", "pairs", where, reason="need both complete sides"))
             continue
-        margin = chosen - rejected
+        (pc, rc, first), (pr, rr, second) = chosen, rejected
+        margin = (pc - rc) - (pr - rr)
         z = beta * margin
         if not math.isfinite(z):
             issues.append(Finding("UNKNOWN", "pairs", where, reason="DPO exceeds numerical range"))
             continue
-        loss = max(0.0, -z) + math.log1p(math.exp(-abs(z)))
-        results[pair] = {"margin": margin, "loss": loss}
+        loss = _softplus(-z)
+        # Large log ratios can cancel, so the margin itself says nothing about its rounding.
+        steps = max(abs(pc - rc) + abs(pr - rr), abs(pc - pr) + abs(rc - rr))
+        noise = total(first, second, rounding(2 * steps))
+        likely, worst = (_softplus(beta * d - z) - loss for d in noise[:2])
+        spread = total(Noise(likely, worst, noise.kind), rounding(4 * loss, noise.kind))
+        results[pair] = {"margin": (margin, noise), "loss": (loss, spread)}
     if not issues:
         issues.append(Finding("PASS", "pairs", reason=f"{len(groups)} pairs"))
     for check, observed in outputs.items():
@@ -334,7 +385,8 @@ def check_dpo(
         ):
             issues.append(Finding("UNKNOWN", check, reason="need matching complete pairs"))
         for pair, values in results.items():
-            _compare(issues, check, f"pair={pair}", values[check], observed.get(pair), atol)
+            value, noise = values[check]
+            _compare(issues, check, f"pair={pair}", value, observed.get(pair), noise, atol)
         if len(issues) == start:
             issues.append(Finding("PASS", check))
     return Result(tuple(issues), boundary)
