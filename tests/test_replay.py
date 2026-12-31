@@ -1,0 +1,109 @@
+"""Faults are injected in the sampled window, before the replay check."""
+
+from dataclasses import replace
+
+import pytest
+
+from rewardcheck import replay, td
+
+EVENTS = [
+    replay.Event(0, 0, 10, 0, False, False, [0.1]),
+    replay.Event(1, 0, 10, 1, False, False, [0.2]),
+    replay.Event(2, 0, 10, 2, False, True, [0.3]),
+    replay.Event(3, 0, 11, 0, True, False, [1.1]),
+    replay.Event(4, 1, 10, 1, True, False, [2.1]),
+]
+
+
+def test_reordered_draws_and_repeated_starts_are_counted():
+    draws = [
+        replay.Draw([3], [1.1]),
+        replay.Draw([0, 1, 2], [0.3]),
+        replay.Draw([1, 2], [0.3]),
+        replay.Draw([0, 1, 2], [0.3]),
+    ]
+    result = replay.check_windows(EVENTS[::-1], draws, n_steps=3, expected_starts=[0, 0, 1, 3])
+    result.assert_ok(require=("continuity", "boundary", "successor", "counts"))
+    assert dict(result.counts) == {0: 2, 1: 1, 3: 1}
+    result = replay.check_windows(EVENTS, draws, n_steps=3, expected_starts=[0, 1, 3])
+    assert result.coverage["counts"] == "FAIL"
+    assert "id=0 expected=1 observed=2" in str(result)
+
+
+def test_timeout_uses_the_final_frame_even_when_wrong_state_makes_a_consistent_target():
+    def check(events, frame):
+        return replay.check_windows(events, [replay.Draw([1, 2], frame)], n_steps=3)
+
+    reset = [1.0]
+    result = check(EVENTS, reset)
+    assert result.coverage["successor"] == "FAIL"
+    assert "draw=0 offset=1 id=2" in str(result)
+    assert "expected=0.3 observed=1" in str(result)
+    assert result.next_probe
+    td.check_arrays(
+        rewards=[[1, 1]], lengths=[2], bootstrap=reset, allowed=[True], gamma=0.5, targets=[1.75]
+    ).assert_ok(require=("target",))
+    for events, frame in (
+        ([EVENTS[1], replace(EVENTS[2], successor=None)], reset),
+        (EVENTS, None),
+        (EVENTS, EVENTS[2].successor),  # aliased mutable storage
+    ):
+        missing = check(events, frame)
+        assert missing.coverage["boundary"] == "PASS"
+        with pytest.raises(AssertionError, match="successor=UNKNOWN"):
+            missing.assert_ok(require=("successor",))
+    fixed = check(EVENTS, [0.3])
+    fixed.assert_ok()
+    with pytest.raises(AssertionError, match="counts=NOT_CHECKED"):
+        fixed.assert_ok(require=("counts",))
+
+
+@pytest.mark.parametrize(
+    "ids,n,check,offset",
+    [
+        ([0, 2], 3, "continuity", 1),
+        ([1, 0], 2, "continuity", 1),
+        ([0, 1], 1, "continuity", 1),
+        ([0], 3, "boundary", 0),  # stopped too soon
+        ([0, 4], 2, "boundary", 1),  # different environment
+        ([2, 3], 3, "boundary", 1),  # continued after timeout
+        ([3, 0], 2, "boundary", 1),  # continued after termination
+    ],
+)
+def test_window_fails_even_without_the_actual_successor(ids, n, check, offset):
+    result = replay.check_windows(EVENTS, [replay.Draw(ids)], n_steps=n)
+    assert result.coverage[check] == "FAIL"
+    assert f"draw=0 offset={offset} id={ids[offset]}" in str(result)
+    assert result.coverage["successor"] == "UNKNOWN"
+
+
+def test_flags_and_episode_identity_are_independent_checks():
+    changed = replace(EVENTS[1], truncated=True)
+    result = replay.check_windows([changed, EVENTS[2]], [replay.Draw([1, 2], [0.3])], n_steps=2)
+    assert result.coverage["boundary"] == "FAIL"
+    assert result.coverage["successor"] == result.coverage["continuity"] == "PASS"
+
+
+@pytest.mark.parametrize(
+    "events,draws,n",
+    [
+        (EVENTS, [], 1),
+        (EVENTS, [replay.Draw([])], 1),
+        (EVENTS, [replay.Draw([0], [0.1])], False),
+        (EVENTS, [replay.Draw([9], [0.1])], 1),
+        (EVENTS + [EVENTS[0]], [replay.Draw([0], [0.1])], 1),
+        ([replace(EVENTS[0], truncated=None)], [replay.Draw([0], [0.1])], 1),
+        (EVENTS, [replay.Draw([True], [0.2])], 1),
+    ],
+)
+def test_incomplete_or_ambiguous_evidence(events, draws, n):
+    result = replay.check_windows(events, draws, n_steps=n)
+    assert result.status == "UNKNOWN" and result.next_probe
+
+
+def test_missing_events_do_not_erase_a_known_failure():
+    result = replay.check_windows(
+        EVENTS, [replay.Draw([9]), replay.Draw([0], [2.0])], n_steps=1
+    )
+    assert result.status == "FAIL"
+    assert "draw=1 offset=0 id=0" in str(result)
