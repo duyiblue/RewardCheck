@@ -232,3 +232,76 @@ def test_reward_only_intervention_misses_timeout_policy() -> None:
 
 def test_timeout_reset_can_pass_the_bellman_equation(tmp_path: Path) -> None:
     observe(tmp_path, n=3, timeout=True, seed=0, variant="reset")
+
+
+def test_large_targets_and_windows_cut_at_the_write_head_are_healthy(tmp_path: Path) -> None:
+    """SB3 shortens the newest windows and rounds every target in float32."""
+    import numpy as np
+    import torch as th
+    from stable_baselines3 import DQN
+    from stable_baselines3.common.logger import configure
+    from stable_baselines3.dqn import dqn as dqn_module
+
+    size, gamma = 64, 0.99
+    rng = np.random.default_rng(0)
+    frames = rng.normal(size=(size + 1, 1, 4)).astype(np.float32)
+    model = DQN(
+        "MlpPolicy", "CartPole-v1", buffer_size=80, n_steps=3, gamma=gamma, device="cpu", seed=0
+    )
+    try:
+        model.set_logger(configure(str(tmp_path), []))
+        buf = model.replay_buffer
+        events = []
+        for j in range(size):
+            events.append(replay.Event(j, 0, 0, j, False, False, frames[j + 1, 0].copy()))
+            reward = rng.normal(size=1).astype(np.float32)
+            buf.add(frames[j], frames[j + 1], np.array([[0]]), reward, np.array([False]), [{}])
+        with th.no_grad():
+            model.q_net_target.q_net[-1].bias.add_(500)
+        batches: list[Any] = []
+        captured: list[Any] = []
+        real = buf._get_samples
+
+        def sample(_inds, env=None):
+            batches.append(real(np.arange(size), env=env))
+            return batches[-1]
+
+        def fake_loss(*args: Any, **_: Any) -> None:
+            captured.append(args[1].detach().clone())
+            raise Sentinel
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(buf, "_get_samples", sample)
+            mp.setattr(dqn_module.F, "smooth_l1_loss", fake_loss)
+            mp.setattr(model.policy.optimizer, "step", _forbidden_step)
+            with pytest.raises(Sentinel):
+                model.train(gradient_steps=1, batch_size=size)
+        (batch,) = batches
+        with th.no_grad():
+            bootstrap = model.q_net_target(batch.next_observations).max(dim=1).values
+    finally:
+        model.env.close()
+
+    # SB3 reports the length of each window only through its discount.
+    lengths = np.rint(np.log(batch.discounts.numpy()[:, 0]) / np.log(gamma)).astype(int)
+    assert lengths.tolist() == [3] * (size - 2) + [2, 1]
+    ids = [list(range(j, j + k)) for j, k in enumerate(lengths.tolist())]
+    draws = [replay.Draw(*row) for row in zip(ids, batch.next_observations, strict=True)]
+    report = replay.check_windows(events, draws, n_steps=3)
+    assert report.coverage["boundary"] == report.status == "UNKNOWN"
+    complete = replay.check_windows(events, draws, n_steps=3, newest_ids=[size - 1])
+    complete.assert_ok(require=("continuity", "boundary", "successor"))
+    assert replay.check_windows(events, draws, n_steps=3, newest_ids=[9]).status == "FAIL"
+
+    inputs = {
+        "rewards": [buf.rewards[row, 0] for row in ids],
+        "lengths": lengths,
+        "bootstrap": bootstrap,
+        "allowed": [True] * size,
+        "gamma": gamma,
+        "targets": captured[0],
+        "discounts": batch.discounts,
+    }
+    td.check_arrays(**inputs).assert_ok(require=("discount", "target"))
+    # Below the spacing of float32 at 500, a fixed limit rejects these healthy targets.
+    assert td.check_arrays(**inputs, atol=1e-5).coverage["target"] == "FAIL"

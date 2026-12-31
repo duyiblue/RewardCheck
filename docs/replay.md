@@ -34,8 +34,13 @@ assert dict(windows.counts) == {7: 2, 9: 1}
 
 Record the actual IDs after the replay gather and mask. Each draw contains exactly the
 active steps for one target. Both termination and truncation end the window, even when
-the learner bootstraps on timeouts. This check assumes a window stops at the first such
-event or at `n_steps`. Exclude incomplete buffer tails with other stopping rules.
+the learner bootstraps on timeouts. Otherwise a window has `n_steps` transitions.
+
+A buffer can also cut a window at its write head, where the next step does not exist yet.
+Stop the collection log when the batch is sampled and pass the newest stored transition of
+each environment as `newest_ids`. In SB3 these are the actions at `buffer.pos - 1`.
+Windows that stop there pass. Without `newest_ids`, a short window fails if the log
+contains the next step of its episode and is otherwise `UNKNOWN`. Any other early stop fails.
 
 - `continuity` checks step order within an episode and the maximum length.
 - `boundary` checks environment, episode, stopping conditions and the worker in tuple IDs.
@@ -82,8 +87,17 @@ them. Only the first `lengths[i]` entries count. A nonfinite reward in that rang
 the target check even if the bootstrap rule is missing or the row ends early. Padding
 after the active range is ignored. Flat rewards work for one-step targets.
 Other vectors accept shapes `[draw]` and `[draw, 1]`. A missing bootstrap value is safe
-when its coefficient is zero. Comparisons use `math.isclose` with `atol=1e-5` and
-`rtol=0` by default.
+when its coefficient is zero.
+
+The default tolerance starts at `1e-5`. For large targets it follows the float32 rounding
+of the discounted rewards and bootstrap, up to `1e-3`. A larger gap that rounding could
+still explain is `UNKNOWN`, and anything beyond that fails. Pass `atol` or `rtol` to
+apply exactly that limit with the rule of `math.isclose`. With `rtol` alone, `atol` stays `1e-5`.
+
+Pass the recorded arrays themselves so that their precision stays visible. A target stored
+in float16 or bfloat16 is too coarse to pass and gives `UNKNOWN`. Copy it before the cast.
+Half-precision rewards or values from a critic under autocast can pass if they reproduce
+a float32 target. In both cases, a gap larger than their rounding or a nonfinite value fails.
 
 The result exposes expected `discounts`, expected masked `coefficients` and target
 `deltas` (observed minus expected) by draw. Supply the actual pre-mask `discounts`
