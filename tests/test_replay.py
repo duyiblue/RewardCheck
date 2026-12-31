@@ -119,3 +119,10 @@ def test_missing_horizon_cannot_establish_whether_the_draw_ended_early():
     result = replay.check_windows(EVENTS, [replay.Draw([0], [0.1])], n_steps=None)
     assert result.coverage["boundary"] == "UNKNOWN"
     assert result.coverage["successor"] == "PASS"
+
+
+def test_missing_draw_log_differs_from_an_empty_batch():
+    missing = replay.check_windows(EVENTS, None, n_steps=1, expected_starts=[0])
+    empty = replay.check_windows(EVENTS, [], n_steps=1, expected_starts=[0])
+    assert missing.coverage["counts"] == "UNKNOWN"
+    assert empty.coverage["counts"] == "FAIL"

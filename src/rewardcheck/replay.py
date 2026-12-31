@@ -136,7 +136,11 @@ def check_windows(
                         findings.append(replace(f, check="successor", position=pos + detail))
 
     if expected_starts is not None:
-        plan = check_loss("sample starts", expected_ids=expected_starts, consumed_ids=starts)
+        plan = check_loss(
+            "sample starts",
+            expected_ids=expected_starts,
+            consumed_ids=None if draws is None else starts,
+        )
         findings.extend(replace(f, check="counts") for f in plan.findings)
     for name in ("continuity", "boundary", "successor"):
         if not any(f.check == name for f in findings):
