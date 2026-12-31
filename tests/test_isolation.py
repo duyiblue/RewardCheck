@@ -89,6 +89,7 @@ def test_recurrent_reset_and_intentional_carry_with_recycled_buffers():
     "changes",
     [
         {"prefix": A},  # alternate truncated away
+        {"prefix": tuple(A)},  # a container change alone is not an intervention
         {"prefix": [1]},
         {"target": [9, 1, 4]},
         {"positions": [0, 1, 2]},
@@ -156,3 +157,39 @@ def test_callback_error_is_private_and_preserves_completed_control(monkeypatch):
     monkeypatch.setenv("REWARDCHECK_DEBUG", "1")
     with pytest.raises(RuntimeError, match="private prompt"):
         probe(run)
+
+
+@pytest.mark.trl
+@pytest.mark.pinned
+def test_packed_attention_with_trl_padding_free_collation():
+    import torch
+    from transformers import GPT2Config, GPT2LMHeadModel
+    from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(14)
+        config = GPT2Config(vocab_size=16, n_positions=8, n_layer=1, n_head=2, n_embd=16)
+        model = GPT2LMHeadModel(config).eval().requires_grad_(False)
+    collate = DataCollatorForLanguageModeling(pad_token_id=0, padding_free=True)
+
+    @torch.inference_mode()
+    def run(prefix, target):
+        batch = collate([{"input_ids": prefix}, {"input_ids": target}])
+        ids, pos = batch["input_ids"], batch["position_ids"]
+        # Supplying a flat padding mask disables packed boundary detection.
+        mask = torch.ones_like(ids) if leak else None
+        logits = model(ids, position_ids=pos, attention_mask=mask, use_cache=False).logits
+        n = len(prefix)
+        return isolation.Capture(
+            ids[0, :n],
+            ids[0, n:],
+            range(len(target)),
+            pos[0, n:],
+            logits[0, n:].log_softmax(dim=-1),
+            "gpt2/seed14/eval",
+        )
+
+    leak = False
+    probe(run).assert_ok(require=REQUIRE)
+    leak = True
+    assert "FAIL target_isolation id=0 position=0" in str(probe(run))
