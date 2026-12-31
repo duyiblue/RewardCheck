@@ -193,3 +193,16 @@ def test_packed_attention_with_trl_padding_free_collation():
     probe(run).assert_ok(require=REQUIRE)
     leak = True
     assert "FAIL target_isolation id=0 position=0" in str(probe(run))
+
+
+def test_a_control_with_another_prefix_does_not_count_as_a_repeat():
+    prefixes = iter([A, [2, 4], ALT])
+
+    def run(_, target):
+        return packed(next(prefixes), target)
+
+    # Equal scores say nothing about repeatability if the second run read a different A.
+    report = probe(run)
+    assert report.coverage["control"] == report.coverage["target_isolation"] == "UNKNOWN"
+    assert "original prefix did not repeat" in str(report)
+    assert report.coverage["intervention"] == "PASS"
