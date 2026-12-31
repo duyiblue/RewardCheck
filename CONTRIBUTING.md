@@ -30,11 +30,13 @@ Use the same environment to run the full base checks.
 .venv/bin/python scripts/verify.py base
 ```
 
-This runs Ruff, strict mypy and the base tests. It counts every Python source line in the package.
-The core and CLI (including the first-rollout adapters) have a budget of 4,250 lines
-and `src/rewardcheck/parity` has 4,150. Additional offline checks have individual limits
-in [the verification script](scripts/verify.py). Use only the standard library for
-numerical checks and report types. Keep optional framework imports in the adapters.
+This runs Ruff, strict mypy and the base tests. It counts all Python source lines, with a budget of 4,250 for the core package and CLI
+(including the first-rollout adapters) and 4,150 for
+`src/rewardcheck/parity`. Use only the standard library for numerical checks and report
+types. Keep optional framework imports in the adapters.
+
+Additional offline checks have individual limits in [the verification script](scripts/verify.py)
+and do not count toward the core.
 
 ## Write a regression test
 
