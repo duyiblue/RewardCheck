@@ -299,3 +299,49 @@ def test_uncertain_spans_can_only_explain_gaps_their_offsets_could_fill():
         assert versions([PREFIX, piece]).coverage["intervals"] == "FAIL"
     assert versions([last, PREFIX, first]).coverage["intervals"] == "UNKNOWN"
     assert versions([replace(PREFIX, end=2), first, last]).coverage["intervals"] == "FAIL"
+
+
+def test_a_retained_request_can_still_owe_a_use_after_an_earlier_commit():
+    plan = [Work("a", "retained", 1, updates=(9,))]
+    resume([Event("a", 1, 11)], plan=plan, reuse=2).assert_ok(
+        require=("membership", "attempts", "commits", "boundary")
+    )
+    # The checkpoint kept this response for a second update, then the restore dropped it.
+    lost = resume([], plan=plan, reuse=2)
+    assert "FAIL membership request=a" in str(lost) and "missing commit" in str(lost)
+    # An optional second use is a committed request, and dropping it is allowed.
+    resume([], plan=[replace(plan[0], state="committed")], reuse=2).assert_ok()
+    for events, reuse, check in (
+        ([Event("a", 1, 11)], 1, "commits"),  # the plan leaves no use to spend
+        ([Event("a", 1, 11), Event("a", 1, 12)], 2, "commits"),
+        ([Event("a", 2, 11)], 2, "attempts"),
+        ([Event("a", 1, 9)], 2, "boundary"),
+    ):
+        assert resume(events, plan=plan, reuse=reuse).coverage[check] == "FAIL"
+    for state in ("regenerate", "discardable"):
+        assert resume([], plan=[replace(plan[0], state=state)], reuse=2).status == "UNKNOWN"
+
+
+def test_a_lost_regeneration_and_two_accepted_retries_are_faults():
+    plan = [PLAN[2]]
+    lost = resume(EVENTS[:2], plan=plan)
+    assert lost.coverage["membership"] == "FAIL" and "request=c" in str(lost)
+    both = resume([*EVENTS[:3], Event("c", 2, 11)], plan=plan, reuse=2)
+    assert both.coverage["attempts"] == "FAIL"
+    assert "multiple attempts committed" in str(both)
+    assert both.coverage["membership"] == both.coverage["commits"] == "PASS"
+
+
+def test_a_span_inside_another_does_not_hide_later_overlaps():
+    outer = replace(PREFIX, end=5)
+    report = versions([outer, replace(TAIL, start=1, end=2), TAIL])
+    faults = [f for f in report.findings if f.status == "FAIL"]
+    assert [f.reason for f in faults] == ["overlap", "overlap"]
+    assert [f.position.split()[-1] for f in faults] == ["token=1", "token=3"]
+
+
+def test_a_known_overrun_fails_even_if_another_span_has_no_offsets():
+    unknown = replace(TAIL, attempt=None, start=None, end=None)
+    report = versions([PREFIX, replace(TAIL, end=6), unknown])
+    assert report.coverage["intervals"] == "FAIL"
+    assert "wrong response length" in str(report)

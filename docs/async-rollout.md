@@ -83,8 +83,8 @@ assert ar.check_resume(plan, events[:-1]).coverage["membership"] == "FAIL"
 
 | Checkpoint state | What must happen |
 |---|---|
-| `committed` | Include the previously committed update IDs. They count toward the reuse limit. |
-| `retained` | Consume the saved buffered or in-flight attempt. |
+| `committed` | Include the previously committed update IDs. They count toward the reuse limit. No further use is required. |
+| `retained` | Consume the saved buffered or in-flight attempt at least once. If it was already used and is still due another update, include the earlier update IDs. |
 | `regenerate` | Consume a new attempt. Keep the cancelled attempt ID in the manifest. |
 | `discardable` | Drop this request or consume the saved attempt. |
 

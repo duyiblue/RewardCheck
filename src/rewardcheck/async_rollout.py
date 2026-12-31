@@ -291,7 +291,7 @@ def check_resume(
             work.request in plan
             or work.state not in ("committed", "retained", "regenerate", "discardable")
             or not isinstance(work.updates, (list, tuple))
-            or (work.state == "committed") != bool(work.updates)
+            or (work.state != "retained" and (work.state == "committed") != bool(work.updates))
         ):
             ambiguous.add(work.request)
             continue
