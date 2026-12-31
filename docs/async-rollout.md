@@ -38,14 +38,17 @@ The last two tokens still meet the age limit at step 12. The first three do not.
 
 - `intervals` sorts the spans of each consumed attempt and checks coverage from zero
   through the learner's length. Gaps, overlaps and the wrong end offset fail. A
-  missing attempt or unknown length leaves the check inconclusive. Other attempts
-  can remain in flight.
+  span with a missing attempt ID can leave a gap unresolved in that request.
+  Known overlaps and out-of-range offsets still fail, as do gaps in unrelated
+  requests. Other attempts can remain in flight.
 - `age` measures the learner step minus the version's publication step for each
   span. Both zero and `max_age` are allowed. Future versions fail. Missing clocks
   yield `UNKNOWN` and cannot hide a stale span elsewhere.
 - `availability` checks that each span became ready between publication and use.
   Record `ready` on the same learner clock. Omitting all ready steps leaves this
-  check `NOT_CHECKED`. A partial capture yields `UNKNOWN` for missing values.
+  check `NOT_CHECKED`. A missing learner step leaves age unknown, but a ready
+  step before publication still fails. A use before readiness also fails when
+  the publication step is missing.
 
 Use nonempty string or integer IDs and nonnegative integer steps. The check trusts
 the recorded labels. It cannot establish which weights or KV cache were resident.
@@ -87,11 +90,15 @@ assert ar.check_resume(plan, events[:-1]).coverage["membership"] == "FAIL"
 
 `membership` finds missing and unplanned requests. `attempts` checks the identity of
 the committed work. Supply all retry IDs for a regenerated request or omit its
-attempt log. A retry counts only when a commit names it. `commits` caps total uses
-at `reuse` per request, including previous commits. Each use requires a distinct
-update and the same accepted attempt. `boundary` requires checkpoint updates at or
-before `checkpoint_step` and restored commits strictly after it. Omit that argument
-to leave this comparison unchecked.
+attempt log. Give each retry a fresh ID within its request. Repeating an ID
+makes `attempts` inconclusive because the event could be a duplicate log entry.
+Missing retry IDs also give `UNKNOWN` for attempts. A successful commit is still
+counted once, and missing commits remain visible in a complete commit log.
+
+`commits` caps total uses at `reuse` per request, including previous commits.
+Each use requires a distinct update and the same accepted attempt.
+`boundary` requires checkpoint updates at or before `checkpoint_step` and restored
+commits strictly after it. Omit that argument to leave this comparison unchecked.
 
 Pass `None` for a missing manifest or event log. An empty list declares a complete,
 empty record. Without a manifest, duplicate commits can still fail, while omissions

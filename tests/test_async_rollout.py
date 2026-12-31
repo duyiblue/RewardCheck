@@ -199,3 +199,103 @@ def test_invalid_clock_or_reuse_configuration(bad):
         resume(reuse=bad)
     with pytest.raises(ValueError, match="checkpoint_step"):
         check_resume(PLAN, EVENTS, checkpoint_step=bad)
+
+
+def test_duplicate_retry_ids_cannot_establish_which_attempt_was_committed():
+    retry, commit = EVENTS[1:3]
+    report = resume([retry, retry, commit], plan=[PLAN[2]])
+    assert report.coverage == {
+        "membership": "PASS",
+        "attempts": "UNKNOWN",
+        "commits": "PASS",
+        "boundary": "PASS",
+    }
+    with pytest.raises(AssertionError, match="attempts=UNKNOWN"):
+        report.assert_ok(require=tuple(report.coverage))
+    assert "request=c attempt=3" in str(report)
+    # Different requests may both use attempt 3.
+    resume([*EVENTS, Event("d", 3, kind="attempt"), Event("d", 3, 12)]).assert_ok()
+
+
+def test_incomplete_retry_ids_do_not_invalidate_the_commit_log():
+    missing = replace(EVENTS[1], attempt="unknown")
+    report = resume([EVENTS[0], missing, EVENTS[2]])
+    assert report.coverage == {
+        "membership": "FAIL",
+        "attempts": "UNKNOWN",
+        "commits": "PASS",
+        "boundary": "PASS",
+    }
+    assert "FAIL membership request=b" in str(report)
+    assert "unrecorded regeneration" not in str(report)
+    # The unknown retry could be attempt 3. A known cancellation still fails.
+    uncertain = resume([EVENTS[0], missing, *EVENTS[2:]])
+    assert uncertain.status == "UNKNOWN"
+    cancelled = resume([missing, Event("c", 1, 12), EVENTS[3]])
+    assert "cancelled attempt committed" in str(cancelled)
+
+
+def test_incomplete_retries_are_scoped_to_their_request():
+    log = [Event("b", None, kind="attempt"), EVENTS[0], *EVENTS[2:]]
+    report = resume(log)
+    assert "FAIL attempts request=c attempt=3" in str(report)
+    assert report.coverage["membership"] == "PASS"
+
+
+def test_unidentified_span_may_fill_a_gap_only_on_a_compatible_attempt():
+    unknown = replace(TAIL, attempt="unknown")
+    report = versions([PREFIX, unknown])
+    assert report.coverage == dict.fromkeys(("intervals", "age", "availability"), "UNKNOWN")
+    assert "wrong response length" not in str(report)
+    assert versions([PREFIX, replace(unknown, request="s")]).coverage["intervals"] == "FAIL"
+    assert versions([PREFIX, replace(TAIL, attempt=2)]).coverage["intervals"] == "FAIL"
+    assert versions([PREFIX, replace(TAIL, request=None)]).status == "UNKNOWN"
+    # Already matched spans can prove an overlap even if another ID is missing.
+    bad = versions([PREFIX, replace(TAIL, start=2), unknown])
+    assert bad.coverage["intervals"] == "FAIL" and "overlap" in str(bad)
+
+
+def test_ready_before_publication_is_impossible_even_without_a_learner_step():
+    report = versions([replace(PREFIX, ready=9), TAIL], [replace(USE, step=None)])
+    assert report.coverage == {"intervals": "PASS", "age": "UNKNOWN", "availability": "FAIL"}
+    assert "ready before version" in str(report)
+    assert versions(uses=[replace(USE, step=None)]).coverage["availability"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "part", [replace(TAIL, start=None, end=6), replace(TAIL, start=5, end=None)]
+)
+def test_a_single_known_offset_can_already_prove_overrun(part):
+    report = versions([PREFIX, part])
+    assert report.coverage["intervals"] == "FAIL"
+    assert "token=5" in str(report)
+
+
+def test_a_cancelled_attempt_id_cannot_identify_a_new_retry():
+    old = Event("c", 1, kind="attempt")
+    report = resume([old, *EVENTS])
+    assert "repeated retry ID" in str(report)
+    assert report.coverage["attempts"] == "UNKNOWN"
+    assert report.coverage["commits"] == "PASS"
+
+
+def test_missing_request_does_not_erase_other_retry_or_clock_evidence():
+    unknown = replace(EVENTS[1], request=None)
+    report = resume([EVENTS[0], unknown, *EVENTS[2:]])
+    assert report.coverage["attempts"] == "UNKNOWN"
+    assert report.coverage["commits"] == report.coverage["membership"] == "PASS"
+    unrelated = resume([EVENTS[0], replace(unknown, attempt=4), *EVENTS[2:]])
+    assert "unrecorded regeneration" in str(unrelated)
+    report = resume([*EVENTS, Event("unknown", 1, 9)])
+    assert report.coverage["boundary"] == "FAIL"
+    assert report.coverage["membership"] == "UNKNOWN"
+
+
+def test_uncertain_spans_can_only_explain_gaps_their_offsets_could_fill():
+    first = replace(TAIL, attempt=None, end=4)
+    last = replace(TAIL, attempt=None, start=4)
+    # Neither single segment could fill [3, 5), even if it belongs to this attempt.
+    for piece in (first, last):
+        assert versions([PREFIX, piece]).coverage["intervals"] == "FAIL"
+    assert versions([last, PREFIX, first]).coverage["intervals"] == "UNKNOWN"
+    assert versions([replace(PREFIX, end=2), first, last]).coverage["intervals"] == "FAIL"
