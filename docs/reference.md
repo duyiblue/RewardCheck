@@ -47,8 +47,20 @@ at lookup can hide a stale row. Omit `pair_id` and `side` outside preference tra
 
 A vector holds one log probability per input token, aligned to the target after causal
 shift. Only selected tokens are compared. A scalar declares a masked sum. If either
-capture is scalar, only the sum can be checked. The default absolute tolerance is
-`1e-5`. A pass covers these probes at the supplied precision and tolerance.
+capture is scalar, only the sum can be checked. A pass covers these probes at the supplied
+precision and tolerance.
+
+The default absolute tolerance is `1e-5` per token. Adding many tokens in float32 loses
+more, so a sum may differ by the rounding expected for its size and length, up to `1e-3`.
+A larger gap that rounding could still explain is `UNKNOWN`. Beyond that it fails.
+Record per-token vectors on both sides to keep the strict limit for long completions.
+Pass `atol` to apply one fixed limit instead, for example when two forward passes with
+different padding are expected to disagree by more.
+
+Pass the recorded tensors themselves so that their precision stays visible. Scores stored
+in float16 or bfloat16 are too coarse to pass against another capture and give `UNKNOWN`,
+while a gap larger than their rounding still fails. `cache_read` compares two copies of one
+stored number, which can match exactly in any format.
 
 Use the **same** `source` tag for every copy of a capture. The independent baseline
 must have distinct sources and storage from **all** trainer reads and cache writes,
@@ -102,6 +114,11 @@ optional unscaled margins by pair ID. Each side must use the declared completion
 mask. The check uses the scores consumed by the trainer. Run `check_scores` as well
 to verify reference identity. Length normalization and other DPO variants are outside
 this formula.
+
+A margin near zero can be the difference of large scores, so its default tolerance follows
+the scores and their differences, from `1e-5` up to `1e-3`. Capture the exact sums that
+enter the loss. A sum added up again elsewhere can differ in its last digits and leaves
+small gaps `UNKNOWN`.
 
 The [CPU test](../tests/test_reference_trl.py) runs a one-pair TRL DPO trainer with a
 precomputed cache. It scores an independent model, takes an SGD step on the disposable

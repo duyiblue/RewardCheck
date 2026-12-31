@@ -12,7 +12,9 @@ from rewardcheck.reference import Probe, Score
 
 @pytest.mark.trl
 @pytest.mark.pinned
-def test_precomputed_reference_survives_actor_step(tmp_path):
+@pytest.mark.parametrize("repeats", [0, 32, 256])
+def test_precomputed_reference_survives_actor_step(tmp_path, repeats):
+    """Longer completions add up hundreds of float32 scores into one stored number."""
     import torch
     from datasets import Dataset
     from transformers import GPT2Config, GPT2LMHeadModel
@@ -26,22 +28,24 @@ def test_precomputed_reference_survives_actor_step(tmp_path):
             n_layer=1,
             n_head=1,
             n_embd=16,
-            n_positions=16,
+            n_positions=1024,
             bos_token_id=tok.eos_token_id,
             eos_token_id=tok.eos_token_id,
             pad_token_id=tok.pad_token_id,
         )
     ).eval()
     sides = ("chosen", "rejected")
-    pair = {"prompt": "Q", "chosen": "A", "rejected": "B"}
+    pair = {"prompt": "Q", "chosen": "A" + "BA" * repeats, "rejected": "B" + "AB" * repeats}
     probes, baseline = {}, {}
     with torch.no_grad():
         for key, side in enumerate(sides):
             tokens = (*tok.encode(pair["prompt"] + pair[side]), tok.eos_token_id)
-            p = Probe(tokens, (0, 1, 2), (False, True, True), "plain", "raw", "v0", 5, side)
+            span = tuple(range(len(tokens)))
+            mask = (False, *[True] * (len(tokens) - 1))
+            p = Probe(tokens, span, mask, "plain", "raw", "v0", 5, side)
             probes[key] = p
             logits = original(torch.tensor([tokens])).logits[0]
-            logp = logits.log_softmax(-1)[[0, 1], list(tokens[1:])].tolist()
+            logp = logits.log_softmax(-1)[span[:-1], tokens[1:]].tolist()
             baseline[key] = Score(p, [0, *logp], "independent")
 
     trainer = DPOTrainer(
@@ -57,6 +61,7 @@ def test_precomputed_reference_survives_actor_step(tmp_path):
             disable_tqdm=True,
             loss_type="sigmoid",
             beta=0.2,
+            max_length=None,
         ),
         train_dataset=Dataset.from_list([pair]),
         processing_class=tok,
