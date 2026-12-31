@@ -105,3 +105,17 @@ def test_missing_events_do_not_erase_a_known_failure():
     result = replay.check_windows(EVENTS, [replay.Draw([9]), replay.Draw([0], [2.0])], n_steps=1)
     assert result.status == "FAIL"
     assert "draw=1 offset=0 id=0" in str(result)
+
+
+def test_tuple_id_and_dictionary_frame():
+    key = (3, 0, 10, 2)
+    event = replace(EVENTS[2], id=key, successor={"sensor": [1, 3]})
+    result = replay.check_windows([event], [replay.Draw([key], {"sensor": [1, 4]})], n_steps=1)
+    assert "draw=0 offset=0 worker=3 env=0 episode=10 t=2 field=sensor[1]" in str(result)
+    assert result.coverage["successor"] == "FAIL"
+
+
+def test_missing_horizon_cannot_establish_whether_the_draw_ended_early():
+    result = replay.check_windows(EVENTS, [replay.Draw([0], [0.1])], n_steps=None)
+    assert result.coverage["boundary"] == "UNKNOWN"
+    assert result.coverage["successor"] == "PASS"

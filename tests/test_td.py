@@ -100,3 +100,22 @@ def test_missing_and_nonfinite_inputs_do_not_hide_other_failures():
     assert "draw=0 offset=1" in str(result)
     assert "UNKNOWN target draw=1" in str(result)
     assert "FAIL target draw=2 expected=9 observed=5" in str(result)
+
+
+def test_bad_row_does_not_hide_other_rows_or_an_invalid_target():
+    report = check(
+        bootstrap=[[None], [None], [4]],
+        targets=[[math.inf], [4, 5], [8]],
+        coefficients=[[0.125], [0.5], [0.25]],
+    )
+    assert "FAIL target draw=0" in str(report)
+    assert "UNKNOWN target draw=1" in str(report)
+    assert "FAIL target draw=2 expected=9 observed=8" in str(report)
+    assert "FAIL bootstrap_coefficient draw=1" in str(report)
+
+
+def test_discount_does_not_need_a_boundary_or_value():
+    result = check(allowed=None, bootstrap=None, discounts=[0.125, 0.5, 0.25])
+    assert result.coverage["discount"] == "PASS"
+    assert result.coverage["target"] == "UNKNOWN"
+    assert result.deltas == (None, None, None)

@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from ._arrays import _cell_problem, _finite, _grid, _plain, _shared
+from ._arrays import _cell_problem, _finite, _plain, _shared
 from .report import Finding, _CoverageReport
 from .rollout import _integer, _tolerance
 
@@ -28,8 +28,48 @@ class Result(_CoverageReport):
 
 
 def _column(values: Any, n: int) -> list[Any]:
-    grid = _grid(_plain(values), n, 1, True)
-    return [row[0] for row in grid] if grid else [None] * n
+    # Preserve the alignment of other draws when just one reading is malformed.
+    rows = _plain(values)
+    if not isinstance(rows, (list, tuple)) or len(rows) != n:
+        return [None] * n
+    return [r[0] if isinstance(r, (list, tuple)) and len(r) == 1 else r for r in rows]
+
+
+def _target(
+    i: int,
+    rewards: Any,
+    size: int,
+    rate: float,
+    bootstrap: Any,
+    coefficient: float | None,
+    issues: list[Finding],
+) -> float | None:
+    pos = f"draw={i}"
+    row = rewards if isinstance(rewards, (list, tuple)) else [rewards]
+    if coefficient is None:
+        issues.append(Finding("UNKNOWN", "target", pos, reason="need length and boundary rule"))
+        return None
+    if len(row) < size:
+        issues.append(Finding("UNKNOWN", "target", pos, reason="incomplete reward window"))
+        return None
+    active = row[:size]
+    before = len(issues)
+    for j, reward in enumerate(active):
+        status, why = _cell_problem(reward, False)
+        if status:
+            issues.append(Finding(status, "target", f"{pos} offset={j}", reason=f"reward {why}"))
+    value = bootstrap if coefficient else 0.0
+    status, why = _cell_problem(value, False)
+    if status:
+        issues.append(Finding(status, "target", pos, reason=f"bootstrap {why}"))
+    if len(issues) != before:
+        return None
+    try:
+        terms = [rate**j * reward for j, reward in enumerate(active)]
+        return math.fsum([*terms, coefficient * value])
+    except OverflowError:
+        issues.append(Finding("UNKNOWN", "target", pos, reason="target outside numeric range"))
+        return None
 
 
 def check_arrays(
@@ -84,7 +124,8 @@ def check_arrays(
         if status:
             issues.append(Finding(status, name, pos, reason=f"observed {name} {why}"))
         elif expected is None:
-            issues.append(Finding("UNKNOWN", name, pos, reason="need length and boundary rule"))
+            if name != "target":  # _target already recorded the missing inputs
+                issues.append(Finding("UNKNOWN", name, pos, reason="need length and boundary rule"))
         else:
             if not math.isclose(actual, expected, abs_tol=limits[0], rel_tol=limits[1]):
                 issues.append(Finding("FAIL", name, pos, expected, actual))
@@ -92,7 +133,6 @@ def check_arrays(
         return None
 
     for i, size in enumerate(sizes):
-        pos = f"draw={i}"
         discount = float(rate) ** size if _integer(size) and _finite(size) and size > 0 else None
         valid = not _cell_problem(flags[i], True)[0]
         coefficient = discount * flags[i] if discount is not None and valid else None
@@ -102,35 +142,8 @@ def check_arrays(
             compare("discount", i, discount)
         if coefficients is not None:
             compare("bootstrap_coefficient", i, coefficient)
-        deltas.append(None)
-        row = rows[i] if isinstance(rows[i], (list, tuple)) else [rows[i]]
-        if coefficient is None:
-            compare("target", i, None)
-            continue
-        if len(row) < size:
-            issues.append(Finding("UNKNOWN", "target", pos, reason="incomplete reward window"))
-            continue
-        active = row[:size]
-        before = len(issues)
-        for j, reward in enumerate(active):
-            status, why = _cell_problem(reward, False)
-            if status:
-                issues.append(
-                    Finding(status, "target", f"{pos} offset={j}", reason=f"reward {why}")
-                )
-        value = values[i] if coefficient else 0.0
-        status, why = _cell_problem(value, False)
-        if status:
-            issues.append(Finding(status, "target", pos, reason=f"bootstrap {why}"))
-        if len(issues) != before:
-            continue
-        try:
-            terms = [float(rate) ** j * reward for j, reward in enumerate(active)]
-            target = math.fsum([*terms, coefficient * value])
-        except OverflowError:
-            issues.append(Finding("UNKNOWN", "target", pos, reason="target outside numeric range"))
-            continue
-        deltas[-1] = compare("target", i, target)
+        target = _target(i, rows[i], size, float(rate), values[i], coefficient, issues)
+        deltas.append(compare("target", i, target))
     for name in requested:
         if not any(f.check == name for f in issues):
             issues.append(Finding("PASS", name, reason=f"{n} draws match"))

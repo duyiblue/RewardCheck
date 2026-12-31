@@ -76,7 +76,8 @@ def check_windows(
     starts: list[_ID | None] = []
     horizon = _plain(n_steps)
     if not _integer(horizon) or horizon <= 0:
-        findings.append(Finding("UNKNOWN", "continuity", reason="need positive integer n_steps"))
+        for check in ("continuity", "boundary"):
+            findings.append(Finding("UNKNOWN", check, reason="need positive integer n_steps"))
         horizon = None
 
     for i, draw in enumerate(() if draws is None else draws):
