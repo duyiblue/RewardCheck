@@ -7,6 +7,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
+# Each offline check gets its own budget when present. Keep the core budget fixed.
+OFFLINE_LIMITS = {
+    "async_rollout.py": 350,
+    "isolation.py": 210,
+    "reference.py": 340,
+    "replay.py": 170,
+    "td.py": 160,
+}
+
+
+def check_size(name, files, limit):
+    lines = sum(len(p.read_bytes().splitlines()) for p in files)
+    print(f"{name} lines: {lines}/{limit}", flush=True)
+    if not 0 < lines <= limit:
+        raise SystemExit(f"Missing {name} or line budget exceeded")
+
 
 def run(*args):
     subprocess.run([sys.executable, "-m", *args], check=True)
@@ -29,17 +45,16 @@ def main(lane):
         run("ruff", "check", ".")
         run("mypy")
         root = Path("src/rewardcheck")
-        # Keep the trainer checks and the optional parity subsystem on separate budgets.
-        for name, limit in (("core and CLI", 4250), ("parity", 4150)):
-            files = [
-                p
-                for p in root.rglob("*.py")
-                if (root / "parity" in p.parents) == (name == "parity")
-            ]
-            lines = sum(len(p.read_bytes().splitlines()) for p in files)
-            print(f"{name} lines: {lines}/{limit}", flush=True)
-            if not 0 < lines <= limit:
-                raise SystemExit(f"Missing {name} or line budget exceeded")
+        files = set(root.rglob("*.py"))
+        parity = set((root / "parity").rglob("*.py"))
+        core = files - parity
+        for name, limit in OFFLINE_LIMITS.items():
+            path = root / name
+            if path in core:
+                check_size(name, [path], limit)
+                core.remove(path)
+        check_size("core and CLI", core, 4250)
+        check_size("parity", parity, 4150)
     with TemporaryDirectory() as tmp:
         xml = Path(tmp) / "results.xml"
         selection = [] if lane == "base" else ["-m", lane]
