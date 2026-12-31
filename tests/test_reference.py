@@ -98,15 +98,39 @@ def test_copies_of_one_cache_do_not_certify_the_reference():
     assert reference.check_scores(PROBES, None, cache, cached=stale).coverage["cache"] == "FAIL"
 
 
+@pytest.mark.parametrize("tag", ["", "   ", " Unknown ", "default", "None", "N/A"])
+def test_missing_origin_or_version_does_not_certify_the_reference(tag):
+    assert check(observed=scores(tag)).coverage["reference"] == "UNKNOWN"
+    cached = scores("cache")
+    cached[7] = replace(cached[7], probe=replace(REJECTED, version=tag))
+    assert check(cached=cached).coverage["cache"] == "UNKNOWN"
+
+
 @pytest.mark.parametrize("policy", ["periodic", "ema"])
 def test_each_snapshot_uses_its_own_independently_scored_version(policy):
-    after = replace(CHOSEN, version="v1")
-    probes = {1: CHOSEN, 2: after}
-    baseline = {1: Score(CHOSEN, -3, "original"), 2: Score(after, -8, "updated")}
-    read = {1: Score(CHOSEN, -3, "trainer"), 2: Score(after, -8, "trainer")}
+    # Binary classifier. Rebuild the reference parameter from saved actor states.
+    # Sync every two steps or blend 25% of each new parameter into the reference.
+    probes, baseline, read = {}, {}, {}
+    stored = {"periodic": (0, 0, -2), "ema": (0, 1, 0.25)}
+    weight, version = 0, 0
+    for step, actor in enumerate((0, 4, -2)):
+        if policy == "ema":
+            weight, version = 0.75 * weight + 0.25 * actor, step
+        elif step % 2 == 0:
+            weight, version = actor, step
+        p = Probe((0, 1), (0, 1), (False, True), "plain", "raw", f"v{version}")
+        probes[step] = p
+        baseline[step] = Score(p, -math.log1p(math.exp(-weight)), "reconstructed")
+        prob = 1 / (1 + math.exp(-stored[policy][step]))
+        read[step] = Score(p, math.log(prob), "trainer")
     reference.check_scores(probes, baseline, read, policy=policy).assert_ok()
     assert reference.check_scores(probes, baseline, read).status == "FAIL"
-    read[2] = read[1]
+    if policy == "ema":
+        # Averaging log probabilities is a different rule.
+        average = -0.75 * math.log(2) - 0.25 * math.log1p(math.exp(-4))
+        read[1] = replace(read[1], logprobs=average)
+    else:
+        read[2] = read[1]  # missing sync
     assert reference.check_scores(probes, baseline, read, policy=policy).status == "FAIL"
 
 
@@ -115,9 +139,15 @@ def test_nonfinite_selected_scores_fail(value):
     assert check(scores("trainer", (0, value, -2))).status == "FAIL"
 
 
-@pytest.mark.parametrize("value", [(), (0, True, -1), (0, None, -1)])
+@pytest.mark.parametrize("value", [(), (0, True, -2), (0, None, -2)])
 def test_incomplete_scores_are_unknown(value):
     assert check(scores("trainer", value)).status == "UNKNOWN"
+
+
+def test_a_missing_token_does_not_hide_another_difference():
+    report = check(scores("trainer", (0, None, -1)))
+    assert report.status == "FAIL"
+    assert "token=2 expected=-2 observed=-1" in str(report)
 
 
 def test_no_usable_probe_or_invalid_configuration_cannot_pass():
@@ -172,3 +202,45 @@ def test_dpo_missing_duplicate_or_invalid_evidence_cannot_pass():
 def test_dpo_stable_softplus_for_extreme_margins():
     dpo(policy=scores("actor", -2000, -1), margins={42: -2000}, losses={42: 1000}).assert_ok()
     dpo(policy=scores("actor", -1, -2002), margins={42: 2000}, losses={42: 0}).assert_ok()
+
+
+def test_inconsistent_cache_read_is_visible_without_a_baseline():
+    report = reference.check_scores(PROBES, None, scores("disk", -7), cached=scores("disk"))
+    assert report.coverage["reference"] == "UNKNOWN"
+    assert report.coverage["cache_read"] == "FAIL"
+    assert "probe=2 pair=42 side=chosen expected=-3 observed=-7" in str(report)
+
+
+def test_mixed_actor_versions_within_one_pair_are_visible():
+    actor = scores("actor", -2, -5)
+    actor[7] = replace(actor[7], probe=replace(REJECTED, version="v1"))
+    report = dpo(policy=actor)
+    assert report.coverage["pairs"] == "FAIL"
+    assert "mixed versions" in str(report)
+
+
+def test_score_conversion_exception_is_private(monkeypatch):
+    class Broken:
+        def tolist(self):
+            raise RuntimeError("private data")
+
+    monkeypatch.delenv("REWARDCHECK_DEBUG", raising=False)
+    report = check(scores("trainer", Broken()))
+    assert report.status == "ERROR"
+    assert "private data" not in str(report)
+
+
+def test_dpo_keeps_separate_pairs_when_rows_are_interleaved():
+    c, r = replace(CHOSEN, pair_id=13), replace(REJECTED, pair_id=13)
+    inputs = {
+        "probes": {1: c, **PROBES, 3: r},
+        "policy": {**scores("actor", -2, -5), 3: Score(r, -2, "actor"), 1: Score(c, -4, "actor")},
+        "reference": {1: Score(c, -3, "base"), 3: Score(r, -3, "base"), **scores("base")},
+        "margins": {13: -2, 42: 2},
+    }
+    good = {42: math.log1p(math.exp(-1)), 13: math.log1p(math.exp(1))}
+    dpo(**inputs, losses=good).assert_ok()
+    report = dpo(**inputs, losses={**good, 13: good[42]})
+    assert report.status == "FAIL"
+    assert "pair=13" in str(report)
+    assert "pair=42" not in str(report)
