@@ -194,3 +194,59 @@ def test_tuple_ids_expose_cross_worker_draw_even_without_an_event_log():
     assert result.coverage["boundary"] == "FAIL"
     assert result.coverage["successor"] == "UNKNOWN"
     assert "changed worker" in str(result)
+
+
+OPEN = [replay.Event(i, 0, 4, i, False, False, [float(i)]) for i in range(4)]
+
+
+@pytest.mark.parametrize(
+    ("ids", "newest", "expected"),
+    [
+        ([2, 3], None, "UNKNOWN"),  # the write head or a premature stop
+        ([2, 3], [3], "PASS"),
+        ([3], [3], "PASS"),
+        ([2, 3], [2], "FAIL"),  # the buffer ended elsewhere
+        ([2, 3], [], "FAIL"),
+        ([2, 3], [None], "UNKNOWN"),
+        ([0, 1], None, "FAIL"),  # the log shows a next step
+        ([0, 1], [3], "FAIL"),
+        ([0, 1], [None], "FAIL"),
+        ([0, 1], [1], "PASS"),  # the log continued after sampling
+        ([1, 2, 3], None, "PASS"),
+    ],
+)
+def test_a_window_may_stop_short_only_at_the_newest_stored_step(ids, newest, expected):
+    draws = [replay.Draw(ids, [float(ids[-1])])]
+    report = replay.check_windows(OPEN, draws, n_steps=3, newest_ids=newest)
+    assert report.coverage["boundary"] == expected
+    assert report.coverage["continuity"] == report.coverage["successor"] == "PASS"
+    if expected == "UNKNOWN":
+        assert "newest_ids" in str(report) and "newest stored step" in report.next_probe
+
+
+def test_the_next_step_must_belong_to_the_same_worker_environment_and_episode():
+    def report(following, newest=None):
+        events = [replace(OPEN[0], id=(1, 0, 4, 0)), following]
+        draws = [replay.Draw([(1, 0, 4, 0)], [0.0])]
+        return replay.check_windows(events, draws, n_steps=2, newest_ids=newest)
+
+    step = replace(OPEN[1], id=(1, 0, 4, 1))
+    assert report(step).coverage["boundary"] == "FAIL"
+    for other in (
+        replace(step, id=(2, 0, 4, 1)),
+        replace(step, id=(1, 1, 4, 1), env=1),
+        replace(step, id=(1, 0, 5, 1), episode=5),
+        replace(step, id=(1, 0, 4, 2), step=2),
+        replace(step, step=None),
+    ):
+        assert report(other).coverage["boundary"] == "UNKNOWN"
+    report(replace(step, id=(2, 0, 4, 1)), newest=[(1, 0, 4, 0)]).assert_ok()
+
+
+@pytest.mark.parametrize("changes", [{"step": None}, {"env": [0]}, {"episode": "4"}])
+def test_unreadable_coordinates_leave_a_short_window_open(changes):
+    broken = replace(OPEN[0], **changes)
+    for events, key in (([broken, OPEN[1]], 0), ([broken, OPEN[3]], 3)):
+        report = replay.check_windows(events, [replay.Draw([key], [float(key)])], n_steps=2)
+        assert report.coverage["boundary"] == "UNKNOWN"
+        assert "newest stored step" in str(report)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, replace
+from functools import cache
 from typing import Any, ClassVar
 
 from ._arrays import _cell_problem, _plain
@@ -40,10 +41,14 @@ class Result(_CoverageReport):
     counts: tuple[tuple[_ID, int], ...] = ()
     probes: ClassVar[dict[str, str]] = {
         "continuity": "Trace action IDs through the replay gather and final reward mask.",
-        "boundary": "Check worker, environment, episode and raw ending flags before reset.",
+        "boundary": "Check worker, environment, episode, raw ending flags and the newest stored step.",
         "successor": "Copy the final frame before reset and the sampled bootstrap input separately.",
         "counts": "Compare the sampler's planned starts with the batch after selection.",
     }
+
+
+def _worker(key: _ID | None) -> int | None:
+    return key[0] if isinstance(key, tuple) else None
 
 
 def _frame(frame: Any) -> Any:
@@ -60,11 +65,14 @@ def check_windows(
     *,
     n_steps: int,
     expected_starts: Any = None,
+    newest_ids: Any = None,
 ) -> Result:
     """Check actual windows up to n_steps, ending early only at termination or truncation.
 
     Give each transition a stable rollout ID. Draws may be reordered or repeated.
     Supply expected_starts to also compare per-ID multiplicities with a sampling plan.
+    A buffer may also cut a window at its write head. Supply newest_ids, the last stored
+    transition of each environment when sampling ran, to verify those shorter windows.
     """
     findings: list[Finding] = []
     index: dict[_ID, Event | None] = {}
@@ -74,6 +82,23 @@ def check_windows(
             findings.append(Finding("UNKNOWN", "continuity", reason="invalid collection ID"))
             continue
         index[key] = None if key in index else source
+
+    newest = None if newest_ids is None else _ids(newest_ids)
+
+    @cache
+    def steps() -> set[tuple[Any, ...]]:
+        rows = [(_worker(k), *_plain((e.env, e.episode, e.step))) for k, e in index.items() if e]
+        return {row for row in rows if all(map(_integer, row[1:]))}
+
+    def cut(key: _ID | None, event: Event) -> tuple[str, str]:
+        """Without an ending flag, a window may stop short only at the buffer's write head."""
+        if newest and key in newest:
+            return "", ""
+        at = _plain((event.env, event.episode, event.step))
+        later = all(map(_integer, at)) and (_worker(key), *at[:2], at[2] + 1) in steps()
+        if later or (newest is not None and None not in newest):
+            return "FAIL", "ended early"
+        return "UNKNOWN", "ended early, or at the newest stored step. Supply newest_ids"
 
     starts: list[_ID | None] = []
     horizon = _plain(n_steps)
@@ -98,7 +123,7 @@ def check_windows(
             if horizon and j == horizon:
                 findings.append(Finding("FAIL", "continuity", pos, horizon, len(keys), "too long"))
             # Check each coordinate independently, even when only the ID is available.
-            worker = key[0] if isinstance(key, tuple) else None
+            worker = _worker(key)
             for k, field in enumerate(("worker", "env", "episode", "step")):
                 if field == "worker" and not composite:
                     continue
@@ -132,7 +157,9 @@ def check_windows(
                 next_pos = _position(i, j + 1, keys[j + 1])
                 findings.append(Finding("FAIL", "boundary", next_pos, reason=reason))
             elif len(known) == 2 and not any(known) and last and horizon and len(keys) < horizon:
-                findings.append(Finding("FAIL", "boundary", pos, horizon, len(keys), "ended early"))
+                status, reason = cut(key, event)
+                if status:
+                    findings.append(Finding(status, "boundary", pos, horizon, len(keys), reason))
             if last and (event.successor is None or draw.successor is None):
                 reason = "need both the collection frame and the sampled successor"
                 findings.append(Finding("UNKNOWN", "successor", pos, reason=reason))
