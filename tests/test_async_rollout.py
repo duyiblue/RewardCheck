@@ -165,3 +165,37 @@ def test_no_log_no_work_or_ambiguous_records_cannot_certify_resume():
     assert resume([*EVENTS, Event("b", 2, kind="other")]).status == "UNKNOWN"
     with pytest.raises(AssertionError, match="boundary=NOT_CHECKED"):
         check_resume(PLAN, EVENTS, reuse=1).assert_ok(require=("boundary",))
+
+
+def test_partial_spans_still_expose_a_known_overlap_without_guessing_about_missing_tokens():
+    hole = replace(TAIL, start=None, end=None)
+    assert versions([PREFIX, hole]).status == "UNKNOWN"
+    bad = versions([PREFIX, replace(TAIL, start=2, end=4), hole])
+    faults = [f for f in bad.findings if f.status == "FAIL"]
+    assert len(faults) == 1 and faults[0].reason == "overlap"
+    assert "token=2" in faults[0].position
+
+
+def test_regenerated_attempt_must_be_in_the_supplied_attempt_log():
+    report = resume([*EVENTS[:2], Event("c", 99, 12), EVENTS[-1]])
+    assert report.coverage["attempts"] == "FAIL"
+    assert "request=c attempt=99" in str(report)
+    resume(events=EVENTS[2:]).assert_ok()  # only commits were recorded
+
+
+def test_permitted_drop_does_not_certify_unmeasured_attempts_or_update_numbers():
+    result = resume(plan=[PLAN[-1]], events=[])
+    result.assert_ok(require=("membership", "commits"))
+    assert result.coverage["attempts"] == result.coverage["boundary"] == "NOT_CHECKED"
+    with pytest.raises(AssertionError, match="boundary=NOT_CHECKED"):
+        result.assert_ok(require=("boundary",))
+
+
+@pytest.mark.parametrize("bad", [-1, True, 1.5])
+def test_invalid_clock_or_reuse_configuration(bad):
+    with pytest.raises(ValueError, match="max_age"):
+        check_versions([PREFIX], STEPS, [USE], max_age=bad)
+    with pytest.raises(ValueError, match="reuse"):
+        resume(reuse=bad)
+    with pytest.raises(ValueError, match="checkpoint_step"):
+        check_resume(PLAN, EVENTS, checkpoint_step=bad)
