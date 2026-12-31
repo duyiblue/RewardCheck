@@ -8,14 +8,14 @@ from rewardcheck import td
 
 
 def check(**changes):
-    batch = dict(
-        rewards=[[1.0, 2, 3], [4], [5, 6, float("nan")]],
-        lengths=[3, 1, 2],
-        bootstrap=[8, None, 4],
-        allowed=[True, False, True],
-        gamma=0.5,
-        targets=[3.75, 4, 9],
-    )
+    batch = {
+        "rewards": [[1.0, 2, 3], [4], [5, 6, float("nan")]],
+        "lengths": [3, 1, 2],
+        "bootstrap": [8, None, 4],
+        "allowed": [True, False, True],
+        "gamma": 0.5,
+        "targets": [3.75, 4, 9],
+    }
     return td.check_arrays(**{**batch, **changes})
 
 

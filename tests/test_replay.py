@@ -102,8 +102,6 @@ def test_incomplete_or_ambiguous_evidence(events, draws, n):
 
 
 def test_missing_events_do_not_erase_a_known_failure():
-    result = replay.check_windows(
-        EVENTS, [replay.Draw([9]), replay.Draw([0], [2.0])], n_steps=1
-    )
+    result = replay.check_windows(EVENTS, [replay.Draw([9]), replay.Draw([0], [2.0])], n_steps=1)
     assert result.status == "FAIL"
     assert "draw=1 offset=0 id=0" in str(result)
