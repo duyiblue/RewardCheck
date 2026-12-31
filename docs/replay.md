@@ -1,0 +1,100 @@
+# Replay windows and Bellman targets
+
+A timeout can leave the first frame of the next episode in a replay buffer. A target
+computed from that frame can still satisfy the Bellman equation. Check the sampled
+window against a collection log, then check the arithmetic at the loss.
+
+## Trace each draw
+
+Copy the next observation **before auto-reset**. For an auto-resetting vector environment,
+read the final observation supplied with the transition. Keep the original termination
+and truncation flags, environment, episode and step. Assign a stable integer action ID
+or a `(worker, env, episode, step)` tuple as in [rollout](../src/rewardcheck/rollout.py).
+A ring-buffer slot alone loses identity when overwritten.
+
+```python
+from rewardcheck import replay, td
+
+events = [
+    replay.Event(7, env=0, episode=5, step=8, terminated=False, truncated=False, successor=[0.1]),
+    replay.Event(8, env=0, episode=5, step=9, terminated=False, truncated=True, successor=[0.3]),
+    replay.Event(9, env=0, episode=6, step=0, terminated=True, truncated=False, successor=[1.1]),
+]
+draws = [
+    replay.Draw([9], successor=[1.1]),
+    replay.Draw([7, 8], successor=[0.3]),
+    replay.Draw([7, 8], successor=[0.3]),
+]
+windows = replay.check_windows(events, draws, n_steps=3, expected_starts=[7, 7, 9])
+windows.assert_ok(require=("continuity", "boundary", "successor", "counts"))
+assert dict(windows.counts) == {7: 2, 9: 1}
+```
+
+Record the actual IDs after the replay gather and mask. Each draw contains exactly the
+active steps for one target. Both termination and truncation end the window, even when
+the learner bootstraps on timeouts. This check assumes a window stops at the first such
+event or at `n_steps`. Exclude incomplete buffer tails with other stopping rules.
+
+- `continuity` checks step order within an episode and the maximum length.
+- `boundary` checks environment, episode and stopping conditions.
+- `successor` compares the two copies of the last transition's next observation exactly.
+  Use numeric arrays or matching dictionaries of arrays in the same representation.
+  Missing copies or shared mutable storage yield `UNKNOWN`. Identical values cannot
+  distinguish different frames with the same contents.
+- `counts` compares start IDs including repeats, in any order, against an independent
+  sampling plan. Omit `expected_starts` for unplanned draws. Counts are still listed,
+  and that coverage entry is `NOT_CHECKED`.
+
+Try replacing the second draw's successor with `[1.0]`. The report locates the
+mismatch at `draw=1 offset=1 id=8`. Removing the collection-side copy instead gives
+`successor=UNKNOWN`, which blocks `assert_ok`.
+
+## Check the target at loss entry
+
+For a window of length `k`, the expected scalar is the sum of `gamma**j * rewards[j]`
+for `0 <= j < k`, plus `gamma**k * bootstrap` when `allowed` is true. Derive `allowed`
+from the raw flags and the declared timeout policy independently of the trainer's mask.
+Here a time limit permits bootstrapping and a true terminal transition forbids it.
+
+```python
+targets = td.check_arrays(
+    rewards=[[4], [1, 2], [1, 2]],
+    lengths=[1, 2, 2],
+    bootstrap=[None, 8, 8],
+    allowed=[False, True, True],
+    gamma=0.5,
+    targets=[4, 4, 4],
+    discounts=[0.5, 0.25, 0.25],
+    coefficients=[0, 0.25, 0.25],
+)
+targets.assert_ok(require=("discount", "bootstrap_coefficient", "target"))
+assert targets.deltas == (0, 0, 0)
+```
+
+Keep every column in draw order. Supply reward rows of varying lengths or right-pad
+them. Only the first `lengths[i]` entries count. Flat rewards work for one-step targets.
+Other vectors accept shapes `[draw]` and `[draw, 1]`. A missing bootstrap value is safe
+when its coefficient is zero. Comparisons use `math.isclose` with `atol=1e-5` and
+`rtol=0` by default.
+
+The result exposes expected `discounts`, expected masked `coefficients` and target
+`deltas` (observed minus expected) by draw. Supply the actual pre-mask `discounts`
+and final `coefficients` only when measured. Each omitted comparison stays
+`NOT_CHECKED` even when the target matches. The scalar check takes frozen values as
+given. Double DQN action selection, twin critics and entropy terms need separate evidence.
+
+## Reproduce with SB3
+
+[The pinned DQN test](../tests/test_dqn.py) traces the reward gather, active mask
+and sampled successors on CPU. It captures the target entering the Huber loss and
+interrupts training before the optimizer can step. It also replaces a timeout frame
+with the next episode's first observation before sampling. The formula passes and
+the successor check fails for that fault.
+
+Run the first command in the base environment and the second in the
+[SB3 environment](../CONTRIBUTING.md#run-a-trainer-in-isolation).
+
+```bash
+python -m pytest -q tests/test_replay.py tests/test_td.py
+python -m pytest -q -m sb3 tests/test_dqn.py
+```
